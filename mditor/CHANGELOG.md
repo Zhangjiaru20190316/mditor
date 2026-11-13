@@ -1,6 +1,46 @@
 # Changelog
 
 
+## 5.3.5（2026-11-13）：大文档「初次向上滚动抖动（下滑不会）」根修（R14 带内高度预取）
+
+> 完整归因链 / 三轮方案迭代实测 / 同会话 AB 验证见
+> `docs/large-doc-upscroll-bandwarm-report.md`；探针 `perf/tmp-r14/`、
+> 测量产物 `perf/results/r14-upjitter-*.json`（9 份）。
+
+### 根因（r14 基线探针实锤，1MB 档跳 90% 慢滚上 vs 跳 30% 慢滚下）
+
+- cv 档（data-big）顶层块 c-v:auto + 3em 占位：**上方视口**冷块进入浏览器渲染窗
+  （实测 ≈1250px）时变现（3em ↔ 真实高度），高度差平移下方全部内容 = 视口内容
+  整体跳变（up 臂 31 个跳位帧、残差 -120px = 整个滚轮步长被吃掉 vs down 臂 5 帧噪声）；
+  滚动进行中 anchor-comp 不参与（运动帧不补偿），静止后两帧确认补偿 = 可见抽搐；
+- 冷因：prewarm 先下后上（上方 phase③ 最后）且滚动中让路；视口学习只挂文档变化
+  不挂滚动；二次上滚的 remembered size 驱逐↔恢复往返（±23.6 成对震荡）也在基线实锤。
+
+### 修复（`src/lib/cvMemory.ts` R14 段 + `global.css` 量测尺 + `scrollDebug.ts`）
+
+- **带内高度预取**：滚动方向前方预测带（1600px + 步进余量 > 渲染窗 1250px）+
+  idle 双侧轮询，未学块在到达前量高学表；装饰（intrinsic 占位 = 真实高度）经
+  **分簇限块 rebuild-slice 派发**（350ms 防抖、每拍 ≤24 块、上滚大 pos 优先）落地
+  → 浏览器变现 delta≈0；
+- **克隆量测尺 cv-warm-ruler**：候选块 clone 进 .mditor-milkdown 下带 ProseMirror
+  类的隐形容器量高（同排版上下文、宽度对齐、c-v 强制 visible 覆盖）——零 PM 派发、
+  零编辑器布局扰动，实测 ~0.1ms/块（dispatch 路线实测每批 ~160ms 被否决）；
+- **派发时哨兵差值同步补偿**（cvdeco-comp）：上方向块高变化无「安全时刻」，派发后
+  同任务补 scrollTop（零帧可见窗口）；自写 scroll 事件按期望值吞掉；
+- 预算只计真正克隆的候选（已学块跳过不占预算——防带内饥饿）；量测**两阶段读写分离**（阶段一纯读收集候选+缓存宽度、阶段二统一克隆——消除逐候选 gBCR 强制 flush，审查落地）；尺覆盖规则无条件生效（不依赖 data-big）；字体未就绪/sv 隐藏/
+  恢复梯子在飞一律让位；`window.__cvBandWarmCfg={on:false}` 基线臂开关 +
+  `__cvBandWarmStats` 统计；scrollDebug OVERLAP_INTRUDERS 登记 cvdeco-comp。
+
+### 验证（同会话配对 AB，哨兵口径 = 帧时序免疫的同锚块 docTop 帧间不变性）
+
+- 修复关 Σ2838px / 23 次（avg 123px）→ 修复开 **Σ383px / 15 次（avg 25px，↓86%）**；
+  上方变现 Σdh -644 → -273（↓58%）；
+- 量测保真诊断：装饰 intrinsic == 真实布局高逐块一致；残余偏差块全部是行内公式
+  未渲染态（R6/R11 既有水位）；
+- `vitest run` 128 文件 1487 全绿（新增 cvMemory.warm.test.ts 4 例 DOM 契约）；
+  tsc 0 错；eslint 0 error。
+
+
 ## 5.3.4（2026-11-12）：导出公式截断根治 + 导出链全面正确性修复（MC 轮）
 
 ### 根因定罪（Edge headless 真实布局复现，`perf/mathclip/`，证据入 `perf/mathclip/results/`）

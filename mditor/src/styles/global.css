@@ -1857,6 +1857,26 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
   contain-intrinsic-size: auto 3em;
 }
 
+/* ---------- R14 带内高度预取的克隆量测尺 -----------------------------------
+ * .mditor-milkdown 下的隐形容器（app 自有 DOM，PM 只辖 .ProseMirror 子树），
+ * 带 ProseMirror 类命中全部后代排版选择器（global.css 的排版规则均为
+ * .mditor-milkdown .ProseMirror <tag> 后代形态）——尺内克隆与原位同字体/
+ * 行高/边距/表格样式，宽度由 JS 按候选块实宽设置（换行一致）。
+ * 量的是真实高度：克隆继承 data-big 的 c-v:auto 基础规则（后代选择器命中
+ * 尺内块），此处无条件强制 visible——量测正确性不依赖外层档位开关（R14
+ * 审查落地：插件注册与 data-big 当前同源同值，去耦防未来演化分叉）。
+ * absolute + hidden = 不进文档流、不参与宿主滚动几何。 */
+.cv-warm-ruler {
+  position: absolute;
+  left: 0;
+  top: 0;
+  visibility: hidden;
+  pointer-events: none;
+}
+.cv-warm-ruler > * {
+  content-visibility: visible;
+}
+
 /* ---------- Sidebar data panels: read-only while a switch is in flight -----
  * The outline / annotation lists are debounced mirrors — for ~150ms+ after a
  * tab switch they still show the OUTGOING document, and annotation ids
