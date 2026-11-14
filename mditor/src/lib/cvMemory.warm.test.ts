@@ -8,11 +8,14 @@ import { Schema, Node as PMNode } from "@milkdown/prose/model";
 import {
   __cvWarmInternalsForTest,
   __resetCvWarmForTest,
+  decoAnchorComp,
   cvClearStore,
   cvHash,
   cvSizeFor,
   noteCvSize,
 } from "./cvMemory";
+import { peekCached, renderToStringCached } from "./katexCache";
+import { clearInlineBoxes, noteInlineBox } from "./lazyInlineMath";
 
 const schema = new Schema({
   nodes: {
@@ -91,5 +94,60 @@ describe("R14 克隆量测尺（cv-warm-ruler）DOM 契约", () => {
     const node = paraNode("乙");
     expect(noteCvSize(cvHash(node.type.name, node.textContent), 800, 57)).toBe(true);
     expect(cvSizeFor(cvHash(node.type.name, node.textContent))).toEqual({ w: 800, h: 57 });
+  });
+});
+
+describe("R15 克隆量测的行内公式终态化（finalizeCloneMath DOM 契约）", () => {
+  function mathBlock(src: string): HTMLElement {
+    const el = document.createElement("p");
+    el.textContent = "解 ";
+    const span = document.createElement("span");
+    span.className = "mditor-math-inline-lazy";
+    span.dataset.value = src;
+    span.textContent = src; // 占位态：源码文本
+    el.appendChild(span);
+    return el;
+  }
+
+  afterEach(() => {
+    clearInlineBoxes();
+  });
+
+  it("块内有未定形公式（无缓存无盒）→ 尺内冷算真身（顺带填 katexCache），不拒绝量测（v2）", () => {
+    buildHost();
+    const ruler = ensureRuler()!;
+    const el = mathBlock("r15_cold_x");
+    const node = paraNode("r15_cold_x");
+    expect(measureByClone(el, node, 800)).toBe(false); // jsdom offsetWidth=0 → 不学（R14 契约）
+    expect(cvSizeFor(cvHash(node.type.name, node.textContent))).toBeUndefined();
+    expect(ruler.children.length).toBe(0); // finally 清空纪律不变
+    // v2 终态化副作用：冷算结果进了 katexCache（后续量测/渲染命中）
+    expect(peekCached("r15_cold_x", false)).toBeTruthy();
+  });
+
+  it("缓存命中 → 克隆入尺量测（真身 HTML 终态）；盒表命中 → 锁盒终态同样入尺", () => {
+    buildHost();
+    const ruler = ensureRuler()!;
+    renderToStringCached("r15_cached_x", false); // 预热缓存（真身 HTML）
+    const el1 = mathBlock("r15_cached_x");
+    const n1 = paraNode("r15_cached_x");
+    measureByClone(el1, n1, 800);
+    expect(ruler.children.length).toBe(0); // finally 清空纪律不变
+    // jsdom 无布局学不到高度（w=0），但已过终态化处理——不早退不异常即契约
+    noteInlineBox("r15_boxed_x", 42, 18);
+    const el2 = mathBlock("r15_boxed_x");
+    expect(measureByClone(el2, paraNode("r15_boxed_x"), 800)).toBe(false); // w=0 不学
+    expect(ruler.children.length).toBe(0);
+  });
+});
+
+describe("R15 派发段补偿量 decoAnchorComp（纯函数）", () => {
+  it("亚像素死区不补；小幅全补；±8000 限幅；超瞬移防护线弃补", () => {
+    expect(decoAnchorComp(1000, 1000.9)).toBe(0); // 死区
+    expect(decoAnchorComp(1000, 1002)).toBe(2);
+    expect(decoAnchorComp(1000, 9000)).toBe(8000); // 限幅（pin 落地位移是真实位移，必须全补）
+    expect(decoAnchorComp(1000, -9000)).toBe(-8000);
+    expect(decoAnchorComp(1000, 1000 + 12000)).toBe(0); // 哨兵瞬移防护（换块/重建级异常）
+    expect(decoAnchorComp(1000, 1000 - 12000)).toBe(0);
   });
 });

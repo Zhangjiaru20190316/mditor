@@ -367,8 +367,8 @@ describe("R1 行内公式懒渲染", () => {
     setLazyInlineMathEnabled(false);
   });
 
-  it("渲染泵：向上滚动时 band（视口上方）不用富余渲染——无锚定补偿，留队走静止路径", () => {
-    usePumpTimers(); // 冻结时钟：富余恒在——若误用富余，上方 band 当帧即渲染
+  it("渲染泵：向上滚动时 band（视口上方）带内渲染放开——R15 渲染批同步补偿取代留队走静止", () => {
+    usePumpTimers(); // 冻结时钟：富余恒在
     setLazyInlineMathEnabled(true);
     const vh = window.innerHeight;
     const below = makeView("r4u_below_1"); // 视口下方（向上滚时的「其余」组）
@@ -381,11 +381,12 @@ describe("R1 行内公式懒渲染", () => {
     setVisibility(true); // 队列序 [below, above, inView]
     flushFrames(1);
     expect(inView.dom.querySelector(".katex")).toBeTruthy(); // 视口内照常小额渲染
-    expect(above.dom.querySelector(".katex")).toBeFalsy(); // 上方 band：富余也不用（留队）
-    expect(below.dom.querySelector(".katex")).toBeFalsy();
-    advance(450);
-    flushFrames(1); // 静止后补渲染（band 剩余仍先于其余）
+    // R15：上方带当帧渲染（首渲位移由 mathpump-comp 同帧补齐——公式要在
+    // 块进浏览器渲染窗变现之前渲染完，旧「留队走静止」策略废除）
     expect(above.dom.querySelector(".katex")).toBeTruthy();
+    expect(below.dom.querySelector(".katex")).toBeFalsy(); // 「其余」仍留队
+    advance(450);
+    flushFrames(1); // 静止后补渲染
     expect(below.dom.querySelector(".katex")).toBeTruthy();
     for (const v of [below, above, inView]) v.destroy();
     useRealPumpTimers();
@@ -730,10 +731,10 @@ describe("R6 Fix-A：demote 回带竞态（漏渲染 M-d'）", () => {
 });
 
 describe("R6 Fix-B：上滚 band 安全直绘（有高度预留 && 缓存命中）", () => {
-  it("上滚带内：预留+命中直绘；预留+未命中、无预留+命中均留队走静止", async () => {
+  it("上滚带内渲染放开（R15）：命中直绘、未命中走帧预算冷算——位移由 mathpump-comp 兜底", async () => {
     const { noteInlineBox, clearInlineBoxes } = await import("./lazyInlineMath");
     clearInlineBoxes();
-    usePumpTimers(); // 冻结时钟：若误用富余冷算，带内条目当帧即渲染
+    usePumpTimers(); // 冻结时钟：帧预算恒有富余（未命中冷算当帧完成）
     setLazyInlineMathEnabled(true);
     renderToStringCached("up_hit", false); // 预热
     noteInlineBox("up_hit", 80, 20); // 盒预留（宽+高）
@@ -748,13 +749,11 @@ describe("R6 Fix-B：上滚 band 安全直绘（有高度预留 && 缓存命中�
     fireWheel(-120); // 向上滚：band = 视口上方
     setVisibility(true); // 三条入队
     flushFrames(1);
-    expect(hit.dom.querySelector(".katex")).toBeTruthy(); // 预留+命中：直绘（零高度变化）
-    expect(miss.dom.querySelector(".katex")).toBeFalsy(); // 未命中：留队（冷算仍禁）
-    expect(nores.dom.querySelector(".katex")).toBeFalsy(); // 无预留：留队（高度不可控）
-    advance(450);
-    flushFrames(1);
-    expect(miss.dom.querySelector(".katex")).toBeTruthy(); // 静止后补绘
-    expect(nores.dom.querySelector(".katex")).toBeTruthy();
+    // R15：上滚带不再要求「盒预留+命中」——命中直绘，未命中在滚动帧预算
+    // 内冷算（首渲位移由 mathpump-comp 同帧补齐；公式要在块变现前渲染完）
+    expect(hit.dom.querySelector(".katex")).toBeTruthy(); // 命中：直绘
+    expect(miss.dom.querySelector(".katex")).toBeTruthy(); // 未命中：帧预算内冷算
+    expect(nores.dom.querySelector(".katex")).toBeTruthy(); // 命中（无盒）：直绘
     for (const v of [hit, miss, nores]) v.destroy();
     clearInlineBoxes();
     useRealPumpTimers();
@@ -1028,7 +1027,7 @@ describe("R10 Fix-A：预测式主动预渲染", () => {
     setLazyInlineMathEnabled(false);
   });
 
-  it("上滚方向预测带在视口上方：激活入队但消费走泵上滚 band 安全语义（无盒预留留队，静止后补）", () => {
+  it("上滚方向预测带在视口上方：激活入队；冷算超帧预算时留队走静止补绘（R15 预算门）", () => {
     useTickingPumpTimers(6); // 6ms/调用：未命中冷算必超预算（可观测留队）
     setLazyInlineMathEnabled(true);
     // 块在视口上方（-700~-450，上滚预测带内）
@@ -1036,7 +1035,8 @@ describe("R10 Fix-A：预测式主动预渲染", () => {
     fireWheel(-120); // 上滚方向 + 扫描排程
     flushFrames(3);
     const v = doc.views[0];
-    // 已入队（激活计数 +1）但未渲染：上滚 band 无盒预留不直绘、冷算超预算留队
+    // 已入队（激活计数 +1）但未渲染：R15 起上滚带渲染放开，但未命中条目
+    // 仍受滚动帧预算约束（本桩时钟下任何冷算前的预算检查必失败 → 留队）
     expect(getMathPumpStats().proactiveActivated).toBe(1);
     expect(v.dom.classList.contains("mditor-math-inline-ready")).toBe(false);
     // 静止 400ms 后静止补绘路径全量渲染

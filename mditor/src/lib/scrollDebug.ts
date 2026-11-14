@@ -472,16 +472,86 @@ const RESTORE_FAMILY = new Set([
   "heal-restore",
 ]);
 /** 会与恢复梯子竞争的补偿/跟随类写入方（J2 重叠窗口计数对象）。
- *  R14：cvdeco-comp（cv 档带内预取装饰派发的哨兵差值同步补偿）同族登记。 */
+ *  R14：cvdeco-comp（cv 档带内预取装饰派发的哨兵差值同步补偿）同族登记。
+ *  R15：mathpump-comp（行内公式渲染批的哨兵差值同步补偿）同族登记。 */
 const OVERLAP_INTRUDERS = new Set([
   "anchor-comp",
   "typewriter",
   "prewarm-comp",
   "premount-comp",
   "cvdeco-comp",
+  "mathpump-comp",
 ]);
 /** 恢复梯子生命周期窗（80ms 首试 + 300ms×8 重试 ≈ 2.5s）。 */
 const OVERLAP_WINDOW_MS = 2500;
+/** 同步补偿族写入方（R15 双重补偿防线的识别集合）：这些写入已在各自任务
+ *  内把内容位移 paint 前补齐，anchor-comp 不得对同一位移再补。 */
+const COMP_FAMILY_WRITES = new Set([
+  "prewarm-comp",
+  "premount-comp",
+  "cvdeco-comp",
+  "mathpump-comp",
+]);
+
+/** 同步补偿写的期望值登记（R15）：补偿方（cvdeco-comp / mathpump-comp /
+ *  anchor-comp）写 scrollTop 前登记期望值；做「滚动方向/步进」推断的监听
+ *  方（cvMemory 带内预取的 scroll 驱动、lazyInlineMath 的 R13 scroll 驱动）
+ *  在事件里按值匹配即吞掉——自写事件不冒充用户滚动、不污染方向/步进带。
+ *  **非消费式匹配 + 序号去重**（R15 审查 P0-1）：单槽消费式会让两个监听
+ *  只有先注册的能吞掉，后注册的把补偿写当用户滚动（方向翻转/步进抬高/
+ *  误触大跳转重排序）。登记带自增 seq 且不删除（按 windowMs 过期），每个
+ *  监听闭包记已吞 seq，同一 seq 只吞一次。 */
+let expectedScrollWrite: { top: number; at: number; seq: number } | null = null;
+let expectedScrollSeq = 0;
+/** 窗口内补偿写入量（|px|）的时间线——anchor-comp 吸收防线按量级判定
+ *  「docTop 差是否与补偿同源」用（R15 增量审查 P1：无条件吸收会把窗内的
+ *  独立来源位移（图片加载/块公式挂载）永久吞掉）。 */
+const compWriteLog: { at: number; abs: number }[] = [];
+const COMP_WRITE_WINDOW_MS = 250;
+
+export function noteExpectedScrollWrite(top: number, compPx = 0): void {
+  try {
+    expectedScrollWrite = { top, at: performance.now(), seq: ++expectedScrollSeq };
+    const now = performance.now();
+    if (compPx !== 0) compWriteLog.push({ at: now, abs: Math.abs(compPx) });
+    while (compWriteLog.length && now - compWriteLog[0].at > COMP_WRITE_WINDOW_MS) {
+      compWriteLog.shift();
+    }
+  } catch {
+    /* never throw */
+  }
+}
+
+/** 仅供 scrollDebug 内部：窗口内补偿写入总量。 */
+function compWriteSum(): number {
+  const now = performance.now();
+  let sum = 0;
+  for (let i = compWriteLog.length - 1; i >= 0; i--) {
+    if (now - compWriteLog[i].at > COMP_WRITE_WINDOW_MS) break;
+    sum += compWriteLog[i].abs;
+  }
+  return sum;
+}
+
+/** 当前 scroll 值是否命中登记的补偿期望值。非消费式：命中返回登记序号
+ *  （≥0，供监听方去重），未命中/过期返回 -1。 */
+export function matchExpectedScrollWrite(y: number, windowMs = 250): number {
+  try {
+    if (!expectedScrollWrite) return -1;
+    return performance.now() - expectedScrollWrite.at < windowMs &&
+      Math.abs(y - expectedScrollWrite.top) <= 2
+      ? expectedScrollWrite.seq
+      : -1;
+  } catch {
+    return -1;
+  }
+}
+
+/** 仅供测试：清空期望值登记。 */
+export function __resetExpectedScrollWriteForTest(): void {
+  expectedScrollWrite = null;
+  compWriteLog.length = 0;
+}
 
 /** 在任何写 scrollTop / scrollIntoView 的语句前调用。 */
 export function noteScrollWrite(tag: string): void {
@@ -1342,10 +1412,40 @@ export function attachScrollWatch(host: HTMLElement): () => void {
       // 报也不补；确认后的持续位移在 data-big 下由 anchor-comp 全量补偿
       //（内容下移 S → scrollTop += S，视口内容视觉位置不变），补偿写入
       // 打点 write:anchor-comp。
+      // R15 双重补偿防线：cvdeco-comp / mathpump-comp / premount-comp 等
+      // 同步补偿方已在写入任务里把位移 paint 前补齐（视觉已稳定），此处若
+      // 再按 docTop 差补一次 = 同一位移补两次（scrollTop 漂移 + 可见跳变，
+      // r15-diag 实锤 endY 漂到 0 的 runaway 回路）。**按量级吸收**（增量
+      // 审查 P1）：docTop 差 ≤ 窗口内补偿写入总量时才吸收基线（位移与补偿
+      // 同源）；超出部分是独立来源位移（图片加载/块公式挂载），不吸收、
+      // 武装链保留，走正常两帧确认补偿。
+      const compSum = compWriteSum();
       let shift: number | null = null;
       let shiftTag: string | undefined;
       let shiftCompensated = 0;
       if (!moving && Math.abs(st - prevSt) < 0.5) {
+        if (
+          compSum > 0 &&
+          recentWrite != null &&
+          COMP_FAMILY_WRITES.has(recentWrite.tag) &&
+          sentinel &&
+          sentinel.el.isConnected
+        ) {
+          try {
+            const r = sentinel.el.getBoundingClientRect();
+            if (r.width !== 0) {
+              const delta = Math.abs(r.top + st - sentinel.docTop);
+              if (delta <= compSum + 2) {
+                // 与补偿同源（写入方已同步补齐）：吸收基线，不再补
+                sentinel.docTop = r.top + st;
+                compArmed = null;
+              }
+              // else：独立来源位移——不吸收，落入下方正常两帧确认
+            }
+          } catch {
+            /* never throw */
+          }
+        }
         if (
           !sentinel ||
           !sentinel.el.isConnected ||
@@ -1380,6 +1480,10 @@ export function attachScrollWatch(host: HTMLElement): () => void {
                 if (big && host.dataset.smoothJump === undefined) {
                   const comp = Math.max(-ANCHOR_COMP_MAX, Math.min(ANCHOR_COMP_MAX, shift));
                   if (comp !== 0) {
+                    // R15：补偿写登记期望值——下游方向/步进监听（warm 泵、
+                    // math 泵的 scroll 驱动）按值吞掉，不把补偿当用户滚动
+                    //（误翻转方向/抬高步进/误触大跳转重排序）。
+                    noteExpectedScrollWrite(st + comp, comp);
                     noteScrollWrite("anchor-comp");
                     host.scrollTop += comp;
                     shiftCompensated = comp;

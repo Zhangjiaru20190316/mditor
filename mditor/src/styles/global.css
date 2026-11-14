@@ -681,9 +681,13 @@ body.is-resizing .sidebar {
   flex-direction: column;
   overflow: hidden;
 }
-/* 面板切换入场：直接子级（各面板条件渲染，切换即重挂载）fade + 上移 8px */
+/* 面板切换入场：直接子级（各面板条件渲染，切换即重挂载）fade + 上移 8px。
+   fill 用 backwards 不用 both：终帧值与自然态等价，forwards 毫无收益，只会把
+   transform 永久钉在 translateY(0)（非 none）→ 子级成为永久层叠上下文，面板
+   内弹出层（下拉/菜单）的 z-index 被困住，被后续兄弟的不透明底盖掉（5.3.5
+   设置页「字体叠字」同根因，见 settings-field-in 处详注）。 */
 .sb-panel > * {
-  animation: sb-panel-in var(--dur-fast) var(--ease-out) both;
+  animation: sb-panel-in var(--dur-fast) var(--ease-out) backwards;
 }
 @keyframes sb-panel-in {
   from {
@@ -1873,6 +1877,14 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
   visibility: hidden;
   pointer-events: none;
 }
+/* R15 根修：克隆强制 visible 的覆盖必须赢过基础 c-v 规则——r14 版
+ * `.cv-warm-ruler > *` 特异性只有 (0,1,0)，斗不过 data-big 基础规则的
+ * (0,3,0)：尺内克隆全被 c-v:auto 跳过（尺锚在文档流顶部，深滚动位必然
+ * 在浏览器渲染窗外）→ 量出来的永远是 3em=48 占位高（r15-exp2 克隆对照
+ * 实验实锤：任意宽度下克隆恒 48，真实块 32/56）→ pin 全错。基础规则的
+ * :not() 参数计入特异性实为 (0,4,0)，这里升到 (0,5,0)（多一层
+ * .mditor-milkdown）恒胜，不靠源序侥幸；保留弱选择器兜底（非 data-big 档）。 */
+.mditor-editor-host[data-big] .mditor-milkdown .ProseMirror.cv-warm-ruler > *,
 .cv-warm-ruler > * {
   content-visibility: visible;
 }
@@ -2251,6 +2263,10 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
   top: calc(100% + 4px);
   left: 0;
   right: 0;
+  /* z-index 只在「本 Field 不是层叠上下文」时才有全局意义——生动档级联
+     settings-field-in 曾因 fill:both 把每个 Field 钉成永久层叠上下文，本面板
+     被后续 Field 的不透明控件盖住（字叠字），根治见 settings-field-in 处注释；
+     下方 fpp-in 只动 transform 不动 opacity 是另一半保险（首帧冻结不透底）。 */
   z-index: 5; /* 模态卡内浮层；模态本身在 --z-modal 层 */
   background: var(--bg);
   border: 1px solid var(--border);
@@ -4702,12 +4718,19 @@ html[data-motion="lively"] .sb-panel > *:nth-child(n + 4) {
 }
 
 /* 级联入场：设置分区右列各 Field（第 5 项起延迟封顶 100ms，总时长 ≤300ms）。
-   容器自身的入场动画关闭，避免与子级级联叠加成双重淡入。 */
+   容器自身的入场动画关闭，避免与子级级联叠加成双重淡入。
+   fill 必须 backwards 而非 both（5.3.5「字体叠字」根治）：both 会在动画结束后
+   把终帧 transform: translateY(0)（非 none）永久钉在每个 Field 上 → 每个 Field
+   成了永久层叠上下文 → 字体预设下拉（.fpp-panel z-index:5）被困在「字体预设」
+   Field 的上下文里，按 DOM 序被后续 Field 的不透明输入框/触发器盖住，面板行只
+   从字段间透明缝隙里透出来 = 弹层与表单字叠字。backwards 只回填延迟期，动画
+   一结束 transform 回到 none、层叠上下文随之消失，z-index 恢复正常。残余窗口
+   仅剩「分区刚切换 ≤300ms 内就点开弹层」且恰逢入场未完，自愈无感。 */
 html[data-motion="lively"] .settings-pane {
   animation: none;
 }
 html[data-motion="lively"] .settings-pane > * {
-  animation: settings-field-in var(--dur-base) var(--ease-out) both;
+  animation: settings-field-in var(--dur-base) var(--ease-out) backwards;
 }
 html[data-motion="lively"] .settings-pane > *:nth-child(2) {
   animation-delay: 25ms;

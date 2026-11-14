@@ -1,5 +1,7 @@
-// R11 原型（P3：预热批渲染态测高——行内公式盒预留预热）——拍板项，默认
-// 关闭，未拍板不合入。第三次呈报（R5 留档、R6/R8 呈报）。
+// R11 原型（P3：预热批渲染态测高——行内公式盒预留预热）——**R15 拍板默认
+// 开启**（2026-11-14：大文档初次上滚抖动根修轮。r15 归因探针实锤行内公式
+// 占位↔渲染态 ±1 行高差是滚动中主跳变族，盒预留是「占位即终态」的既有机
+// 制；此前三次呈报 R5 留档、R6/R8 呈报未拍板挂起）。
 //
 // 机制（R8 报告 ⑤ 拍板材料 + 本轮 P 归因复核）：1MB 档 cv/公式双预热在用户
 // 快滚下追不上（cov .49→.52 随滚缓涨），冷区行内条目首渲发生高度变化 →
@@ -8,7 +10,7 @@
 // 换装（124~134/全程）。盒表（inlineBoxes）的既有消费端已经全面：
 //   * 占位端（lazyInlineMath paintPlaceholder）：有盒占位即复刻真身行内
 //     盒 → 首渲零高度变化（本模块的主要收益路径）；
-//   * 上滚安全直绘门（hasReservedBox，R6 Fix-B）与 jump 组同步直绘。
+//   * jump 组同步直绘（syncOk 的盒预留门，wheel 回调内零高度变化条件）。
 // 本模块只做一件事：空闲分批把 katexCache 已有渲染态 HTML 的行内公式源码
 // 离屏测盒，提前填 inlineBoxes——把"demote 时才学盒"变成"滚到前已学盒"。
 //
@@ -36,7 +38,7 @@ interface InlineBoxPrewarmCfg {
   batchMs: number;
 }
 
-const DEFAULT_CFG: InlineBoxPrewarmCfg = { on: false, batchMs: 6 };
+const DEFAULT_CFG: InlineBoxPrewarmCfg = { on: true, batchMs: 6 };
 
 const stats = {
   measured: 0,
@@ -53,7 +55,8 @@ function readCfg(): InlineBoxPrewarmCfg {
       .__inlineBoxPrewarmCfg;
     if (!c) return DEFAULT_CFG;
     return {
-      on: c.on === true,
+      // 默认开启后注入部分配置不得把开关关掉：显式 false 才关（基线臂）
+      on: c.on !== false,
       batchMs: typeof c.batchMs === "number" && c.batchMs > 0 ? c.batchMs : DEFAULT_CFG.batchMs,
     };
   } catch {

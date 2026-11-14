@@ -38,13 +38,15 @@
 //    渲染——命中走直绘（hitPaints 软上限与视口内共用计数），未命中在剩余
 //    预算内冷算 KaTeX；预算耗尽或软上限打满即停，band 剩余回插队首（出队
 //    优先级维持 视口内未绘完 > band 剩余 > 其余）。富余是 band 专属的补充
-//    预算，视口内 5ms 语义不变，band 绝不挤占视口内。仅向下滚动启用：band
-//    在视口下方，首渲高度变化（冷算与命中直绘同）只向下生长、不影响视口
-//    内容。向上滚动时 band 在视口上方，首渲高度变化会上移视口内容，而编
-//    辑器滚动容器明确关闭 overflow-anchor（global.css：Chromium 锚定会把
-//    局部布局位移放大成视口来回跳的历史教训；anchor-comp 亦只在静止帧补
-//    偿）——没有锚定补偿可依赖，上方 band 维持留队走静止补渲染路径（demote
-//    记录的 minHeight 与命中直绘届时自然兜底）。
+//    预算，视口内 5ms 语义不变，band 绝不挤占视口内。向下滚动：band 在
+//    视口下方，首渲高度变化（冷算与命中直绘同）只向下生长、不影响视口
+//    内容。向上滚动时 band 在视口上方——R15 起上方带渲染放开（原「维持
+//    留队走静止补渲染」策略废除）：泵每帧渲染批挂 mathpump-comp 同步补偿
+//    （rAF 内 render → flush → 补 scrollTop → paint，零帧可见窗口），上向
+//    激活带扩到渲染窗（≈1250px）外——公式在块变现**前**渲染完，变现即终
+//    高，与 cvMemory 终态化 pin 对齐（上滚 ±24px 成族跳变的根治位）。编辑
+//    器滚动容器仍关闭 overflow-anchor（Chromium 锚定放大位移的历史教训
+//    不变）。
 //  ② 空闲后台预热（lib/mathCachePrewarm.ts）在载入后把整篇公式源码算进
 //    katexCache，冷路径在滚到之前已被消灭。本模块导出 msSinceUserInput
 //    作为输入时间戳的单一来源（渲染泵静止门与预热让路窗口共用，预热模块
@@ -76,6 +78,12 @@ import type { Node as PMNode } from "@milkdown/prose/model";
 import { $prose } from "@milkdown/utils";
 import { peekCached, renderToStringCached } from "./katexCache";
 import { isBigDocCv } from "./memory";
+import {
+  scrollCount,
+  noteScrollWrite,
+  noteExpectedScrollWrite,
+  matchExpectedScrollWrite,
+} from "./scrollDebug";
 
 /** 视口观察余量：提前 800px 渲染（慢速滚动不闪占位）。 */
 const IO_MARGIN = "800px";
@@ -94,6 +102,11 @@ const SCROLL_RENDER_BUDGET_MS = 5;
 /** 滚动中方向性出队的前方带宽（px）：与 IO_MARGIN 同宽——IO 入队的本就是
  *  800px 余量带内的条目，静止补渲染时方向前方（即将滚到的一侧）优先。 */
 const FORWARD_BAND_PX = 800;
+/** R15 上向激活带（px）：上滚方向的预测激活/带内渲染扩到浏览器渲染窗
+ *  （≈1250px）之外——公式要在块变现**之前**渲染完，变现即终高（与 cvMemory
+ *  的终态化 pin 对齐）；渲染位移由渲染批同步补偿兜底，不再依赖
+ *  「盒预留才敢画」的保守门。 */
+const UP_BAND_PX = 1800;
 /** 滚动中每帧最多做多少次 getBoundingClientRect 判定：读阶段批量探测后
  *  统一进入写阶段（避免逐条读写交替触发布局抖动）。探测只针对 IO 余量带
  *  内的条目（带内数量有几何上界，与滚动历史无关），此上限仅作兜底——
@@ -170,7 +183,6 @@ type PendingRender = {
   /** 有渲染态盒尺寸预留（元素级 WeakMap 或 R5 Fix-B 会话表）：上滚 band
    *  直绘的安全前提——锁盒占位已复刻真身行内布局，直绘零折行/行框变化
    *  （R6 Fix-B + R7 Fix-A 宽度维度）。 */
-  hasReservedBox: () => boolean;
   run: () => void;
 };
 
@@ -185,6 +197,8 @@ let scrollDir: 0 | 1 | -1 = 0;
 let lastTouchY: number | null = null;
 /** R13：宿主 scrollTop 差分基线（scroll 驱动预测扫描用；null = 首事件建基线）。 */
 let lastScrollY: number | null = null;
+/** 最近已吞掉的自写补偿登记序号（seq 去重，R15 P0-1）。 */
+let lastSelfWriteSeq = -1;
 /** R10 Fix-A：最近滚轮/触摸步进幅度（px，取近 5 次最大值）——快滚步进可
  *  一步穿越整个预测带（1200px 步进 vs 800px 带），带前沿按步进自适应外扩
  *  让元素提前一步入队（泵在进带/进视口帧渲染，几何上仍视口外完成）。 */
@@ -296,6 +310,7 @@ export function __resetRenderPumpForTest(): void {
   scrollDir = 0;
   lastTouchY = null;
   lastScrollY = null;
+  lastSelfWriteSeq = -1;
   recentSteps.length = 0;
   stepMargin = 0;
   for (const k of Object.keys(pumpStats) as (keyof typeof pumpStats)[]) pumpStats[k] = 0;
@@ -377,6 +392,18 @@ function hookUserInputOnce(): void {
       const t = e.target;
       if (t !== host && t !== document && t !== document.scrollingElement) return;
       const y = host.scrollTop;
+      // R15：自写补偿（mathpump-comp / cvdeco-comp / anchor-comp，经共享
+      // 期望值登记）的 scroll 事件按 seq 去重吞掉（非消费式匹配：单槽消费
+      // 式会让 warm 侧抢走登记、本侧把补偿当用户滚动）——不驱动扫描、不
+      // 污染方向/步进推断；吞掉同时推进基线。
+      const selfWriteSeq = matchExpectedScrollWrite(y);
+      if (selfWriteSeq >= 0) {
+        if (selfWriteSeq !== lastSelfWriteSeq) {
+          lastSelfWriteSeq = selfWriteSeq;
+          lastScrollY = y;
+        }
+        return;
+      }
       if (lastScrollY === null || y === lastScrollY) {
         lastScrollY = y;
         return;
@@ -439,14 +466,14 @@ function pumpScrollFrame(): void {
     if (!entry.el.isConnected) continue; // 已销毁残留：出队丢弃
     if ((entry.probe || entry.ioVisible()) && probes < MAX_RECT_PROBES_PER_FRAME) {
       probes++;
-      // 预测激活条目（非上滚）跳过几何判定：c-v:auto 未布局块的 gBCR 是
-      // 估算位置（偏差可达 2k px 且朝远离视口方向偏——S-g 同源），classify
-      // 会把"即将进视口"的条目错判 rest 拖到真实布局后才渲染（快滚真闪残
-      // 余来源）。预测激活本身已含"即将进入"语义，直接按视口内优先级消费
-      // ——渲染发生在元素真实贴近视口之前（视口外完成）。上滚方向维持几何
-      // 判定（R4-①/R6 Fix-B：视口上方渲染的高度变化会上移视口内容，必须等
-      // 元素真实贴近视口由既有安全规则择机）。
-      const cls = entry.probe && scrollDir !== -1 ? 2 : classifyEntry(entry.el);
+      // 预测激活条目跳过几何判定：c-v:auto 未布局块的 gBCR 是估算位置（偏
+      // 差可达 2k px 且朝远离视口方向偏——S-g 同源），classify 会把"即将进
+      // 视口"的条目错判 rest 拖到真实布局后才渲染（快滚真闪残余来源）。预
+      // 测激活本身已含"即将进入"语义，直接按最高优先级消费——渲染发生在
+      // 元素真实贴近视口之前（视口外完成）。R15：上滚方向预测条目归 band
+      // 组（原 R4-①「维持几何判定等静止」废除——渲染批已挂同步补偿，上
+      // 方带渲染放开）。
+      const cls = entry.probe ? (scrollDir === -1 ? 1 : 2) : classifyEntry(entry.el);
       if (cls === 2) {
         viewport.push(entry);
         continue;
@@ -480,14 +507,12 @@ function pumpScrollFrame(): void {
   }
   // 方向前方带：视口内处理完后时钟仍有富余才动（同一 t0 时钟——富余是
   // band 专属补充预算，视口内 5ms 语义不变）。向下滚动：band 在视口下
-  // 方，首渲高度变化只向下生长、不影响视口内容；向上滚动的 band 在视口
-  // 上方，首渲高度变化会上移视口且没有锚定补偿可依赖（滚动容器刻意关闭
-  // overflow-anchor，见头注释 R4-①），冷算条目维持留队走静止路径。
-  // R6 Fix-B：上滚 band 的「有渲染态高度预留 && 缓存命中」条目直绘——
-  // 占位 minHeight 已撑住渲染态行高，直绘前后块高零变化，不上移视口
-  // 内容（上滚安全约束不破）；消除上滚尖峰积压与拖尾长尾（T-c 定罪，
-  // pump-trace A-up 尖峰 vpUnready=21/q=9）。命中走直绘（hitPaints 与
-  // 视口内共用软上限计数）；无预留或未命中照旧留队走静止补渲染。
+  // 方，首渲高度变化只向下生长、不影响视口内容。向上滚动（R15 起放开，
+  // 原 R4-①「留队走静止」与 R6 Fix-B「盒预留+命中才直绘」的保守门废除）：
+  // 帧尾渲染批统一挂 mathpump-comp 同步补偿（见 pumpCompensate），上方带
+  // 首渲位移 paint 前补齐；命中直绘（hitPaints 软上限），未命中在滚动帧
+  // 预算内冷算——公式要在块进浏览器渲染窗变现之前渲染完（变现即终高，
+  // 与 cvMemory 终态化 pin 对齐）。
   let bandIdx = 0;
   if (
     scrollDir === 1 &&
@@ -506,20 +531,27 @@ function pumpScrollFrame(): void {
       else break; // 剩余预算耗尽
     }
   } else if (scrollDir === -1 && band.length > 0) {
-    // 上滚：直绘的条目出队，未直绘的保持 band 原序回插（帧尾与其余 band
-    // 剩余同路），后续帧可再次尝试直绘或等静止补渲染。
+    // R15：上滚带解除「盒预留+命中才直绘」的保守门——渲染批已挂同步补偿
+    //（mathpump-comp，rAF 内 paint 前补齐），上方块首渲位移零帧可见；命中
+    // 直绘（软上限），未命中在滚动帧预算内冷算。公式要在块进浏览器渲染窗
+    //（≈1250px）变现**之前**渲染完——变现即终高，与 cvMemory 终态化 pin
+    // 对齐（r15 归因 dh=±24 成族的根治位）。
     const remaining: PendingRender[] = [];
     for (const entry of band) {
-      if (
-        hitPaints < SCROLL_HIT_PAINT_CAP &&
-        entry.hasReservedBox() &&
-        entry.isCached()
-      ) {
+      if (entry.isCached()) {
+        if (hitPaints >= SCROLL_HIT_PAINT_CAP) {
+          remaining.push(entry);
+          continue;
+        }
         hitPaints++;
         entry.run();
         continue;
       }
-      remaining.push(entry);
+      if (performance.now() - t0 < SCROLL_RENDER_BUDGET_MS) {
+        entry.run();
+      } else {
+        remaining.push(entry);
+      }
     }
     band.length = 0;
     for (const e of remaining) band.push(e);
@@ -534,12 +566,77 @@ function pumpScrollFrame(): void {
   for (const e of next) pendingRenders.push(e);
 }
 
+// ---- R15 渲染批同步补偿 -----------------------------------------------------
+// r15 归因探针（perf/results/r15-attrib-*.json）实锤：上滚/静止补渲染落在
+// 视口**上方**块里的行内公式首渲（±一行高 ≈24px，katex dh=±23-24 成族）
+// 直接平移视口内容，anchor-comp 两帧确认迟到 = 「抖一下又弹回」。泵的每帧
+// 渲染批在 rAF 内、paint 前完成——批前记哨兵（视口顶块 docTop）、批后差值
+// 同帧补写 scrollTop（R7 Fix-B v3 / cvdeco-comp 同款纪律：render → flush →
+// 补偿 → paint，零帧可见窗口）。恢复梯子在飞让位（梯子自有锚块精落地）。
+
+/** 视口顶块哨兵（二分；孩子按文档序 rect 单调）。 */
+function pumpAnchorDocTop(): { el: Element; docTop: number } | null {
+  try {
+    const host = document.querySelector<HTMLElement>(".mditor-editor-host");
+    const pm = document.querySelector<HTMLElement>(".mditor-milkdown .ProseMirror");
+    if (!host || !pm) return null;
+    const hostTop = host.getBoundingClientRect().top;
+    const kids = pm.children;
+    let lo = 0;
+    let hi = kids.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (kids[mid].getBoundingClientRect().bottom > hostTop) {
+        found = mid;
+        hi = mid - 1;
+      } else {
+        lo = mid + 1;
+      }
+    }
+    if (found < 0) return null;
+    const r = kids[found].getBoundingClientRect();
+    if (r.height <= 0) return null;
+    return { el: kids[found], docTop: r.top + host.scrollTop };
+  } catch {
+    return null;
+  }
+}
+
+/** 渲染批补偿的哨兵瞬移防护线（px）：泵批是单帧渲染批，位移量级（若干行
+ *  高 × 带内块数）远小于装饰段（cvMemory 侧 12000/8000 体系）；超过即视
+ *  为哨兵失效/换块，弃补交 anchor-comp。 */
+const PUMP_COMP_GUARD_PX = 4000;
+
+/** 渲染批补偿：批后哨兵差值同帧补写（含共享期望值登记——warm/math 两泵
+ *  的 scroll 驱动监听按值吞掉自写事件）。 */
+function pumpCompensate(a0: { el: Element; docTop: number } | null): void {
+  if (!a0) return;
+  try {
+    const host = document.querySelector<HTMLElement>(".mditor-editor-host");
+    if (!host || host.dataset.smoothJump !== undefined) return;
+    if (!a0.el.isConnected) return;
+    const r = a0.el.getBoundingClientRect();
+    if (r.height <= 0) return;
+    const d = r.top + host.scrollTop - a0.docTop;
+    if (Math.abs(d) < 1 || Math.abs(d) > PUMP_COMP_GUARD_PX) return; // 死区 / 哨兵瞬移防护
+    const target = host.scrollTop + d;
+    noteExpectedScrollWrite(target, d);
+    noteScrollWrite("mathpump-comp");
+    host.scrollTop += d;
+    scrollCount("mathpump.comp");
+  } catch {
+    /* 补偿失败由 anchor-comp 兜底 */
+  }
+}
+
 function schedulePump(): void {
   if (pumpScheduled) return;
   pumpScheduled = true;
   window.requestAnimationFrame(() => {
     pumpScheduled = false;
     if (!pendingRenders.length) return;
+    const anchor0 = lazyEnabled ? pumpAnchorDocTop() : null;
     if (scrollQuiet(performance.now())) {
       // 静止：全量补渲染（原 R1b 行为，帧预算 10ms）。
       pumpStats.quietFrames++;
@@ -551,6 +648,7 @@ function schedulePump(): void {
       // 滚动中：视口内小额渲染 + 方向优先重排，不再空转等待静止窗口。
       pumpScrollFrame();
     }
+    pumpCompensate(anchor0); // R15：渲染批位移同帧补齐（静止补渲染同样适用）
     if (pendingRenders.length) schedulePump();
   });
 }
@@ -632,9 +730,10 @@ export function proactiveSweep(): number {
   const up = scrollDir === -1;
   const bandNear = up ? hostRect.top + 40 : hostRect.bottom - 40;
   // 带前沿按最近步进自适应外扩（快滚步进可一步穿越基础带——提前一步入队，
-  // 泵的 classifyEntry 仍在既有几何带内择机渲染，语义不变）。
+  // 泵的 classifyEntry 仍在既有几何带内择机渲染，语义不变）。R15：上向带
+  // 扩到 UP_BAND_PX（渲染窗外）——公式须在块变现前渲染完（变现即终高）。
   const bandFar = up
-    ? hostRect.top - FORWARD_BAND_PX - stepMargin
+    ? hostRect.top - UP_BAND_PX - stepMargin
     : hostRect.bottom + FORWARD_BAND_PX + stepMargin;
   const lo = Math.min(bandNear, bandFar), hi = Math.max(bandNear, bandFar);
   // 游标修正：带近沿附近的块（步进式，通常每扫描 ≤2~3 步）
@@ -690,8 +789,9 @@ function scheduleProactiveSweep(force = false): void {
  *  位移发生**前**把 jump 组（视口沿 ~ 沿+stepPx）换装完成：位移后用户看到
  *  的一步已是真身。同步渲染只做缓存命中直绘（innerHTML <0.5ms/条）且限
  *  JUMP_SYNC_CAP 条/事件（输入延迟保护），未命中/超限降级入队走泵帧预算；
- *  上滚方向同步渲染仅限盒预留+缓存命中（零高度变化安全条件，R6 Fix-B 同
- *  语义），fresh 条目留泵/静止补绘。band 组（stepPx ~ stepPx+band）照常
+ *  上滚方向同步渲染仅限盒预留+缓存命中（wheel 回调内没有渲染批补偿包裹，
+ *  只做零高度变化渲染；泵内路径已由 R15 mathpump-comp 放开），fresh 条目
+ *  留泵/静止补绘。band 组（stepPx ~ stepPx+band）照常
  *  入队（泵在新位置帧渲染，仍在视口外）。 */
 const JUMP_SYNC_CAP = 48;
 
@@ -714,7 +814,7 @@ function proactiveSweepSync(stepPx: number): void {
   const jumpLo = edge - jumpSpan;
   const jumpHi = edge + jumpSpan;
   const far = up
-    ? edge - stepPx - FORWARD_BAND_PX
+    ? edge - stepPx - UP_BAND_PX
     : edge + stepPx + FORWARD_BAND_PX;
   const lo = Math.min(jumpLo, far);
   const hi = Math.max(jumpHi, far);
@@ -950,8 +1050,6 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
       enqueuedAt: performance.now(),
       ioVisible: () => ioVisible,
       isCached: () => peekCached(current, false) !== undefined,
-      hasReservedBox: () =>
-        renderedBoxes.has(dom) || inlineBoxFor(current) !== undefined,
       probe: mode != null,
       run: () => {
         queued = false;
