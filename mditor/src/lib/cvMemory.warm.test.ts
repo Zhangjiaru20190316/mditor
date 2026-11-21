@@ -34,18 +34,32 @@ function paraNode(text: string): PMNode {
   return doc.child(0);
 }
 
-function buildHost(): { host: HTMLElement; milk: HTMLElement; pm: HTMLElement } {
+/** R16 fix-1c：withCrepe=true 时补 `.milkdown`（Crepe root）层，对齐真身
+ *  结构 `.mditor-editor-host > .mditor-milkdown > .milkdown > .ProseMirror`
+ *  （@milkdown/core 给编辑器容器加此类——审查 P1-3：旧 fixture 无此层，
+ *  尺的主挂载路径静默走了降级分支，零覆盖）。 */
+function buildHost(
+  withCrepe = true
+): { host: HTMLElement; milk: HTMLElement; crepe: HTMLElement | null; pm: HTMLElement } {
   document.body.replaceChildren();
   const host = document.createElement("div");
   host.className = "mditor-editor-host";
   const milk = document.createElement("div");
   milk.className = "mditor-milkdown";
+  let crepe: HTMLElement | null = null;
   const pm = document.createElement("div");
   pm.className = "ProseMirror";
-  milk.appendChild(pm);
+  if (withCrepe) {
+    crepe = document.createElement("div");
+    crepe.className = "milkdown";
+    crepe.appendChild(pm);
+    milk.appendChild(crepe);
+  } else {
+    milk.appendChild(pm);
+  }
   host.appendChild(milk);
   document.body.appendChild(host);
-  return { host, milk, pm };
+  return { host, milk, crepe, pm };
 }
 
 const { ensureRuler, measureByClone } = __cvWarmInternalsForTest();
@@ -57,14 +71,26 @@ afterEach(() => {
 });
 
 describe("R14 克隆量测尺（cv-warm-ruler）DOM 契约", () => {
-  it("尺挂在 .mditor-milkdown 下（app 自有 DOM，PM 只辖 .ProseMirror 子树）、带 ProseMirror 类命中同排版后代选择器、懒建幂等", () => {
-    const { milk } = buildHost();
+  it("R16 fix-1c 主路径：尺挂进真身 .milkdown（Crepe root）内——全部 .milkdown 祖先链（.milkdown .ProseMirror p 等）对克隆原生命中；尺类不含 milkdown（祖先已真）", () => {
+    const { crepe } = buildHost(true);
+    const r1 = ensureRuler();
+    expect(r1).not.toBeNull();
+    expect(crepe).not.toBeNull();
+    expect(r1!.parentElement).toBe(crepe);
+    expect(r1!.className).toContain("ProseMirror");
+    expect(r1!.className).toContain("cv-warm-ruler");
+    expect(r1!.className).not.toContain("milkdown"); // 双类形态（fix-1b）已随挂载点根修退役
+    expect(ensureRuler()).toBe(r1); // 懒建幂等
+  });
+
+  it("R16 fix-1c 降级路径：无 .milkdown（Crepe root 缺失）时回退挂 .mditor-milkdown 并退回双类形态（保真降级，仍优于裸挂）", () => {
+    const { milk } = buildHost(false);
     const r1 = ensureRuler();
     expect(r1).not.toBeNull();
     expect(r1!.parentElement).toBe(milk);
+    expect(r1!.className).toContain("milkdown"); // 降级：自带 .milkdown 类补单祖先链
     expect(r1!.className).toContain("ProseMirror");
-    expect(r1!.className).toContain("cv-warm-ruler");
-    expect(ensureRuler()).toBe(r1); // 懒建幂等
+    expect(ensureRuler()).toBe(r1);
   });
 
   it("量后清空尺（不积累克隆布局成本）、零高度（jsdom 无布局）不写高度表", () => {
@@ -81,13 +107,13 @@ describe("R14 克隆量测尺（cv-warm-ruler）DOM 契约", () => {
   });
 
   it("尺脱离宿主后自动重建（换档/宿主重建后旧尺失效路径）", () => {
-    const { milk } = buildHost();
+    const { crepe } = buildHost();
     const r1 = ensureRuler()!;
-    expect(r1.parentElement).toBe(milk);
+    expect(r1.parentElement).toBe(crepe);
     r1.remove(); // 模拟宿主重建
     const r2 = ensureRuler()!;
     expect(r2).not.toBe(r1);
-    expect(r2.parentElement).toBe(milk);
+    expect(r2.parentElement).toBe(crepe);
   });
 
   it("高度表正常写入路径不受量测尺影响（数值口径由 learnVisibleSizes/探针覆盖）", () => {

@@ -29,6 +29,12 @@ import { useMemoryGuard } from "../hooks/useMemoryGuard";
 import { BlockContextMenu } from "./BlockContextMenu";
 import { persistImage } from "../lib/imageManager";
 import { attachScrollWatch, noteScrollWrite } from "../lib/scrollDebug";
+// R16 fix-2：恢复落位收尾把新视口变现带的行内公式重排到泵队首（落位程序
+// 写入无 wheel 打点，预测带不重建——变现先于渲染的 ±24 族主源）。
+// R16 fix-3：同时以「上方优先」序重启预热（恢复落位动线=用户将向上滚，
+// 先下后上的预热序让上方带永远最后被学——首滚撞冷带裸变现主源）。
+import { prioritizeRestoreBandMath } from "../lib/lazyInlineMath";
+import { prewarmRestoreCover, prewarmRestoreResequence } from "../lib/cvMemory";
 import {
   captureViewportAnchor,
   scrollToViewportAnchor,
@@ -391,6 +397,13 @@ export const Editor = memo(
       if (richTop > 0 && host) {
         let tries = 0;
         let lastLanded = host.scrollTop; // 初次写入后的实际落点（可能被钳）
+        // R17 fix-8：内容生长观测——重解析/懒挂载未完成时 scrollHeight 持续
+        // 增长，8 次×300ms 的梯子寿命（~2.5s）在慢解析下等不到高度长齐，
+        // 放弃时落点被钳在半途乃至 0（r17 探针「落位放弃 scrollTop=0」轮，
+        // r16G-A1/r16SM-A1 同款）。生长窗内延长重试（独立预算 40×300ms），
+        // untouched/settled 判据不变——用户一滚即尊重现状放弃。
+        let lastH = host.scrollHeight;
+        let extendedTries = 0;
         const retry = () => {
           viewportRetryRef.current = null;
           const el = scrollerRef.current;
@@ -400,15 +413,24 @@ export const Editor = memo(
           // anchor-comp 兜底。
           if (anchor && scrollToViewportAnchor(el, anchor, "tab-restore")) {
             delete el.dataset.smoothJump;
+            prioritizeRestoreBandMath();
+            prewarmRestoreResequence();
             return;
           }
           // 有人滚动过 → 尊重现状放弃；达标或次数用尽 → 收尾。
           const untouched = Math.abs(el.scrollTop - lastLanded) <= 2;
           const settled = Math.abs(el.scrollTop - richTop) <= 2;
-          if (!untouched || settled || tries >= 8) {
+          const growing = el.scrollHeight - lastH > 500;
+          lastH = el.scrollHeight;
+          const budgetLeft =
+            tries < 8 || (growing && extendedTries < 40);
+          if (!untouched || settled || !budgetLeft) {
             delete el.dataset.smoothJump;
+            prioritizeRestoreBandMath();
+            prewarmRestoreResequence();
             return;
           }
+          if (tries >= 8) extendedTries++;
           tries++;
           noteScrollWrite("tab-restore");
           el.scrollTop = richTop;
@@ -416,6 +438,11 @@ export const Editor = memo(
           viewportRetryRef.current = window.setTimeout(retry, 300);
         };
         host.dataset.smoothJump = "1";
+        // R17 fix-9：预量测随梯子起飞——梯子飞行期（80ms~2.5s）覆盖链只
+        // 量测/入队不派发（warmDecoTick/flush 对 sj 让位），收尾时带内块
+        // 已量完，首拍派发 1-2 个大段即完成变现带装饰（长梯=慢解析场景
+        // 的免费量测窗；窗口给 4s 容忍长梯）。
+        prewarmRestoreCover(4000);
         // 首次重试收紧到 80ms：内容已就位的常规切换（big→big 换标签）一跳
         // 即精确落位，不给用户看到近似位置的机会。
         viewportRetryRef.current = window.setTimeout(retry, 80);

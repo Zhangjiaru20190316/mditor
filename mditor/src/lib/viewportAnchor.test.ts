@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { describe, expect, it } from "vitest";
-import { matchAnchorIndex } from "./viewportAnchor";
+import { matchAnchorIndex, __fingerprintForTest } from "./viewportAnchor";
 
 describe("matchAnchorIndex（P1-4 恢复落点锚块匹配）", () => {
   const texts = [
@@ -47,5 +48,39 @@ describe("matchAnchorIndex（P1-4 恢复落点锚块匹配）", () => {
 
   it("empty anchor text never matches", () => {
     expect(matchAnchorIndex(get, { text: "", index: 1 })).toBe(-1);
+  });
+});
+
+// R17 fix-10：渲染不变指纹——懒公式占位态与 KaTeX 渲染态 textContent 不同
+// （源码文本 ↔ 字形文本），指纹必须归一到 data-value 源码，否则锚块找回
+// 在「重解析 + 泵未渲染」窗口必然失配 → 纯 scrollTop 梯子被未长齐高度
+// 钳制（落点漂移/落 0）。
+describe("R17 fix-10：anchorFingerprint 渲染不变性", () => {
+  function blockWithMath(inner: string): HTMLElement {
+    const el = document.createElement("p");
+    el.innerHTML = `在 x_0 处 <span class="mditor-math-inline-lazy" data-value="f(x_0)\\neq 0">${inner}</span> 连续`;
+    return el;
+  }
+
+  it("占位态（源码文本）与渲染态（KaTeX 字形文本）指纹一致", () => {
+    const placeholder = blockWithMath("f(x_0)\neq 0");
+    const rendered = blockWithMath("<span class=\"katex\"><math><semantics>x</semantics></math>(x_0)≠0</span>");
+    const fp1 = __fingerprintForTest(placeholder);
+    const fp2 = __fingerprintForTest(rendered);
+    expect(fp1).toBeTruthy();
+    expect(fp1).toBe(fp2);
+  });
+
+  it("公式段在指纹中以源码出现（而非渲染态字形）", () => {
+    const rendered = blockWithMath("<b>KaTeX 字形</b>");
+    const fp = __fingerprintForTest(rendered);
+    expect(fp).toContain("f(x_0)\\neq 0");
+    expect(fp).not.toContain("KaTeX 字形");
+  });
+
+  it("无公式块行为不变（纯文本规范化）", () => {
+    const el = document.createElement("p");
+    el.textContent = "  普通   文本  ";
+    expect(__fingerprintForTest(el)).toBe("普通 文本");
   });
 });

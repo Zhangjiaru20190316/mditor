@@ -29,10 +29,41 @@ export interface ViewportAnchor {
 /** 指纹长度上限（块首 64 字符足够区分，控制邻域扫描的 textContent 成本）。 */
 const FINGERPRINT_LEN = 64;
 
-/** 规范化块文本指纹（capture 与 match 共用同一实现，保证可匹配）。 */
+/** R17 fix-10：渲染不变块文本指纹。懒公式占位与渲染态是**同一元素**
+ * （.mditor-math-inline-lazy，data-value 恒为源码），但 textContent 随
+ * 渲染态改变（占位=源码文本 ↔ 渲染=KaTeX 字形文本）。捕获（切走时块在
+ * 视口内、公式已渲染）与恢复匹配（重解析后占位态、泵尚未渲染）跨态必须
+ * 把公式段归一到源码——否则锚块找回退化成纯 scrollTop 梯子（被未长齐
+ * 高度钳制，落点漂移乃至落 0：r17 探针「落位放弃 scrollTop=0」轮与
+ * 「锚落地终点二值性（561k/611k 两区）」同源）。64 字符截断后提前退出，
+ * ±32 邻域 × 每次重试的扫描成本可控。 */
 function anchorFingerprint(el: Element): string | null {
   try {
-    const t = (el.textContent ?? "")
+    const parts: string[] = [];
+    let collected = 0;
+    const walk = (node: Node): void => {
+      if (collected >= FINGERPRINT_LEN * 2) return; // 余量截断（规范化会缩）
+      if (node.nodeType === 3) {
+        const v = node.nodeValue ?? "";
+        parts.push(v);
+        collected += v.length;
+        return;
+      }
+      if (node.nodeType !== 1) return;
+      const child = node as Element;
+      if (child.classList.contains("mditor-math-inline-lazy")) {
+        // 公式子树整体替换为源码——渲染态无关（data-value 缺失时退回
+        // textContent，与旧行为等价不更差）。
+        const src = (child as HTMLElement).dataset.value ?? child.textContent ?? "";
+        parts.push(src);
+        collected += src.length;
+        return;
+      }
+      child.childNodes.forEach(walk);
+    };
+    walk(el);
+    const t = parts
+      .join("")
       .trim()
       .replace(/\s+/g, " ")
       .slice(0, FINGERPRINT_LEN);
@@ -40,6 +71,11 @@ function anchorFingerprint(el: Element): string | null {
   } catch {
     return null;
   }
+}
+
+/** 仅供测试：渲染不变指纹的 DOM 契约（jsdom 可跑，布局无关）。 */
+export function __fingerprintForTest(el: Element): string | null {
+  return anchorFingerprint(el);
 }
 
 /**

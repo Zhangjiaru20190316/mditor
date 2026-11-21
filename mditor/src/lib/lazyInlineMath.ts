@@ -95,6 +95,18 @@ const DEMOTE_DELAY = 2500;
 const SCROLL_QUIET_MS = 400;
 /** 渲染泵单帧预算（ms）：静止后每帧最多花这么多时间补渲染。 */
 const PUMP_FRAME_BUDGET_MS = 10;
+/** R17 fix-7：恢复覆盖窗内的泵帧预算（ms）。落位收尾的反应窗（~300ms）内
+ *  变现带的公式必须渲染完（r16 终轮 P 族 n=69-117 Σ780-1300 的 ±24 族 =
+ *  「变现先于渲染」），10ms/帧在 KaTeX 冷算 + 队列前置条目竞争下追不上。
+ *  只作用于静止补渲染路径（scrollQuiet 门），用户一滚即回普通路径；24ms
+ *  长帧只出现在交互前，不可见。 */
+const PUMP_RESTORE_BUDGET_MS = 24;
+/** 恢复覆盖窗的泵加速截止时间戳（performance.now() 时钟；0 = 不在窗内）。 */
+let pumpRestoreUntil = 0;
+/** 纯函数（单测）：泵帧预算选择——覆盖窗内用恢复档，否则普通档。 */
+export function pumpFrameBudget(now: number, restoreUntil: number): number {
+  return now < restoreUntil ? PUMP_RESTORE_BUDGET_MS : PUMP_FRAME_BUDGET_MS;
+}
 /** 滚动中视口内小额渲染预算（ms）：滚动未静止时每帧只花这么多渲染已进入
  *  真实视口的条目（KaTeX 未命中路径）；缓存命中直绘不受此预算约束。取 5ms
  *  与输入事件合并的帧预算同量级——滚动中主诉是不掉帧，不是补齐公式。 */
@@ -251,6 +263,11 @@ const pumpStats = {
   syncDefer: 0,
   /** R13 观测：scroll 事件驱动的预测扫描排程次数（滚动条拖拽/键滚/程序化滚动剖面）。 */
   scrollDriven: 0,
+  /** R16 fix-2 观测：恢复落位收尾重排到队首的变现带条目数（累计）。 */
+  restorePrioritized: 0,
+  /** R16 fix-2b 观测：恢复落位带内激活入队的行内条数（与 wheel 驱动的
+   *  proactiveActivated 口径分开——审查 P2-6）。 */
+  restoreActivated: 0,
 };
 
 /** 泵统计快照（按需 O(队列长度)；探针轮询用，泵帧内不调用）。 */
@@ -274,6 +291,8 @@ export function getMathPumpStats(): {
   proactiveSweeps: number;
   proactiveActivated: number;
   scrollDriven: number;
+  restorePrioritized: number;
+  restoreActivated: number;
 } {
   const now = performance.now();
   let live = 0;
@@ -313,6 +332,7 @@ export function __resetRenderPumpForTest(): void {
   lastSelfWriteSeq = -1;
   recentSteps.length = 0;
   stepMargin = 0;
+  pumpRestoreUntil = 0; // R17 fix-7：覆盖窗一并复位
   for (const k of Object.keys(pumpStats) as (keyof typeof pumpStats)[]) pumpStats[k] = 0;
 }
 
@@ -437,7 +457,13 @@ export function msSinceUserInput(): number {
 
 /** 视口分类（读阶段，每元素一次 rect）：2 视口内 / 1 滚动方向前方带内 /
  *  0 其余。视口判定用真实视口（无余量）——IO 的 800px 余量带负责提前入队，
- *  这里负责「用户此刻正看着的」。 */
+ *  这里负责「用户此刻正看着的」。R17 fix-13：上滚带宽度升到 UP_BAND_PX
+ *  （1800）——IO 激活（800px 余量）落进 800~1800 环的条目此前被判 rest
+ *  留队，浏览器渲染窗（≈1250px）在泵轮到它们之前就把块变现（r17 终轮
+ *  late 族 ±8-16 双跳的机制：变现源码态→泵渲染→二次移位）；与 R15 的
+ *  「变现即终高」语义对齐（band 组渲染批已挂 mathpump-comp，命中直绘受
+ *  SCROLL_HIT_PAINT_CAP 软上限约束）。下滚带维持 800：下方首渲只向下生
+ *  长、不移视口内容。 */
 function classifyEntry(el: HTMLElement): 0 | 1 | 2 {
   const r = el.getBoundingClientRect();
   const vh = window.innerHeight;
@@ -446,7 +472,7 @@ function classifyEntry(el: HTMLElement): 0 | 1 | 2 {
     return r.top >= vh && r.top < vh + FORWARD_BAND_PX ? 1 : 0;
   }
   if (scrollDir === -1) {
-    return r.bottom <= 0 && r.bottom > -FORWARD_BAND_PX ? 1 : 0;
+    return r.bottom <= 0 && r.bottom > -UP_BAND_PX ? 1 : 0;
   }
   return 0;
 }
@@ -638,10 +664,13 @@ function schedulePump(): void {
     if (!pendingRenders.length) return;
     const anchor0 = lazyEnabled ? pumpAnchorDocTop() : null;
     if (scrollQuiet(performance.now())) {
-      // 静止：全量补渲染（原 R1b 行为，帧预算 10ms）。
+      // 静止：全量补渲染（原 R1b 行为；R17 fix-7：恢复覆盖窗内提速）。
+      // 预算选择复用 t0（少一次 performance.now() 调用——逐调用递增时钟
+      // 的契约测试按调用次数计费，多一次读数就多耗一份帧预算）。
       pumpStats.quietFrames++;
       const t0 = performance.now();
-      while (pendingRenders.length && performance.now() - t0 < PUMP_FRAME_BUDGET_MS) {
+      const budget = pumpFrameBudget(t0, pumpRestoreUntil);
+      while (pendingRenders.length && performance.now() - t0 < budget) {
         pendingRenders.shift()!.run();
       }
     } else {
@@ -656,6 +685,97 @@ function schedulePump(): void {
 function enqueueRender(entry: PendingRender): void {
   pendingRenders.push(entry);
   schedulePump();
+}
+
+/** R16 fix-2：恢复落位收尾后的「变现带优先」重排。落位是程序 scrollTop
+ *  写入——无 wheel/touch 打点，泵的预测带（proactiveSweep）与方向态不会
+ *  为新视口重建；静止补绘路径按入队序 FIFO 消费（10ms/帧），而落位时队列
+ *  里排在前面的往往是开档视口（文档顶部）的条目——用户第一个滚动动作发
+ *  生时，新视口变现带（浏览器渲染窗 ~1250px + 上向 1800px 渲染放开带）内
+ *  的公式还没轮到渲染，块变现先于公式渲染 → 终态化 pin（=渲染态高）与
+ *  变现时刻高度一行之差 ±24px 成族（r16-firstup 主臂 A 实锤：fix-1 消掉
+ *  表格族后 P 族 -24×37 次成为主残余，全部集中在落位收尾后 ~135ms 内）。
+ *
+ *  fix-2b：只重排已在队列的条目不够——带内块的行内往往**从未被激活入
+ *  队**（skip 块无 IO 回调、预测扫描靠 wheel 打点，落位两者皆无）。
+ *  先按块框几何双向扫带（游标二分 + 线性推进，O(带内块数)）把未渲染
+ *  行内经 activateFns("probe") 入队，再把带内 pending 重排到队首。
+ *  gBCR 对 c-v:auto 未布局块是估算位置（偏差可达 ~2k px）——误入=提前
+ *  渲染、漏出=维持原队列语义，幂等无害。 */
+export function prioritizeRestoreBandMath(): void {
+  try {
+    if (!lazyEnabled) return;
+    let hostBottom = window.innerHeight;
+    // ① 双侧变现带激活扫描（块框几何，游标增量修正——proactiveSweep 同款）
+    const st = getSweepState();
+    if (st && st.blocks.length) {
+      const hostRect = st.host.getBoundingClientRect();
+      // 隐藏宿主守卫（审查 P1-2）：sv 模式 rich 面 display:none、gBCR 全 0，
+      // 无守卫会把全文档块误判带内、激活全部未渲染公式（数十秒后台冷算）。
+      if (hostRect.height === 0) return;
+      // R17 fix-7：打开泵加速窗（900ms）。带内公式渲染完是「变现即终高」
+      // 的另一半前提（pin 只能保住布局高度，公式后渲染照样 ±24 移位）；
+      // 窗口由每次重扫续期（cvMemory 覆盖链逐帧调用）。放在隐藏守卫之后
+      // ——sv 隐藏时不提速（无激活条目，提速无意义且语义干净）。
+      pumpRestoreUntil = performance.now() + 900;
+      hostBottom = hostRect.bottom;
+      const lo = -UP_BAND_PX - 600;
+      const hi = hostBottom + 600;
+      while (
+        st.cursor < st.blocks.length - 1 &&
+        st.blocks[st.cursor].getBoundingClientRect().bottom < lo
+      )
+        st.cursor++;
+      while (
+        st.cursor > 0 &&
+        st.blocks[st.cursor - 1].getBoundingClientRect().bottom >= lo
+      )
+        st.cursor--;
+      for (let i = st.cursor; i < st.blocks.length; i++) {
+        const b = st.blocks[i];
+        const r = b.getBoundingClientRect();
+        if (r.top >= hi) break;
+        if (r.bottom <= lo) continue;
+        for (const el of b.querySelectorAll<HTMLElement>(
+          ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
+        )) {
+          const fn = activateFns.get(el);
+          if (fn && fn("probe")) pumpStats.restoreActivated++; // 口径单列（审查 P2-6）
+        }
+      }
+    }
+    // ② 带内 pending 重排到队首（静止路径 FIFO 随后数帧清完）。上沿与 ①
+    // 同口径（hostRect.bottom——审查 P2-5）。
+    if (!pendingRenders.length) return;
+    const bandLo = -UP_BAND_PX - 600;
+    const bandHi = hostBottom + 600;
+    const head: PendingRender[] = [];
+    const tail: PendingRender[] = [];
+    for (const e of pendingRenders) {
+      if (!e.el.isConnected) continue; // 已销毁残留：顺手出队（泵同语义）
+      let inBand = false;
+      try {
+        const r = e.el.getBoundingClientRect();
+        inBand = r.bottom > bandLo && r.top < bandHi;
+      } catch {
+        /* 读失败保留原序 */
+      }
+      (inBand ? head : tail).push(e);
+    }
+    if (!head.length) {
+      if (tail.length !== pendingRenders.length) {
+        pendingRenders.length = 0;
+        pendingRenders.push(...tail);
+      }
+      return;
+    }
+    pumpStats.restorePrioritized += head.length;
+    pendingRenders.length = 0;
+    pendingRenders.push(...head, ...tail);
+    schedulePump();
+  } catch {
+    /* never throw */
+  }
 }
 
 // ---- R10 Fix-A：预测式主动预渲染（症状 S 根因 S-g 的对冲路径）------------

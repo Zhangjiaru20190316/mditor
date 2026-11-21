@@ -1870,7 +1870,11 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
  * 尺内块），此处无条件强制 visible——量测正确性不依赖外层档位开关（R14
  * 审查落地：插件注册与 data-big 当前同源同值，去耦防未来演化分叉）。
  * absolute + hidden = 不进文档流、不参与宿主滚动几何。 */
-.cv-warm-ruler {
+.cv-warm-ruler,
+/* R16 fix-1b：尺加 .milkdown 类后，crepe 的 `.milkdown { position:
+ * relative }`（reset.css）与尺的 absolute 同为 (0,1,0)——靠宿主前缀升到
+ * (0,2,0) 恒胜，不靠源序侥幸。 */
+.mditor-editor-host .cv-warm-ruler {
   position: absolute;
   left: 0;
   top: 0;

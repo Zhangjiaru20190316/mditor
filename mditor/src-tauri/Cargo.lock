@@ -2114,7 +2114,7 @@ dependencies = [
 
 [[package]]
 name = "mditor"
-version = "5.3.6"
+version = "5.3.8"
 dependencies = [
  "futures-util",
  "object_store",

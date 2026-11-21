@@ -68,7 +68,7 @@ import { asMilkdownPlugins } from "../lib/pluginCast";
 import { mathLiveGuardPlugin } from "../lib/mathLiveGuard";
 import { normalizeMathDelimiters } from "../lib/mathNormalize";
 import { mathConfigSignature, parseMathMacros } from "../lib/mathConfig";
-import { cvIntrinsicPlugin, startCvPrewarm } from "../lib/cvMemory";
+import { cvIntrinsicPlugin, prewarmRestoreResequence, startCvPrewarm } from "../lib/cvMemory";
 import { blockSelectionHighlight } from "../lib/blockSelectionHighlight";
 import { startMathCachePrewarm } from "../lib/mathCachePrewarm";
 import { noteScrollWrite } from "../lib/scrollDebug";
@@ -125,7 +125,7 @@ import {
   unbindEditor,
 } from "../lib/parsePipeline";
 import { installIncrementalSerializer, warmIncrementalSerializer } from "../lib/incrementalSerializer";
-import { lazyInlineMath, setLazyMathBySize } from "../lib/lazyInlineMath";
+import { lazyInlineMath, prioritizeRestoreBandMath, setLazyMathBySize } from "../lib/lazyInlineMath";
 import { setBlockPreMountEnabled } from "../lib/blockPreMount";
 import { startInlineBoxPrewarm } from "../lib/inlineBoxPrewarm";
 import { stampHeadingIdsFromCtx } from "../lib/headingStamp";
@@ -2738,6 +2738,15 @@ export function useMilkdown(opts: Options): MilkdownHandle {
           } catch {
             /* best-effort */
           }
+        }
+        // R16（审查 P2-7）：rebuild-restore 与 tab-restore 同为程序写入、
+        // 同样「落位后首滚上」——挂同款钩子（变现带公式优先渲染 + 上方
+        // 优先预热/带内快覆盖）。
+        try {
+          prioritizeRestoreBandMath();
+          prewarmRestoreResequence();
+        } catch {
+          /* best-effort */
         }
       });
     });
