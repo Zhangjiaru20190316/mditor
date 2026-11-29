@@ -124,9 +124,7 @@ pub async fn print_png_job(
     }
     let paper = match paper.as_deref() {
         None | Some("A4") | Some("Letter") | Some("A3") => paper,
-        Some(other) => {
-            return Err(format!("纸张规格不支持（{other}），允许 A4 / Letter / A3"))
-        }
+        Some(other) => return Err(format!("纸张规格不支持（{other}），允许 A4 / Letter / A3")),
     };
     let flag = Arc::new(AtomicBool::new(false));
     // 毒化取值（lib.rs E4 同款惯例）：insert 被跳过会产生无法取消的幽灵
@@ -141,7 +139,15 @@ pub async fn print_png_job(
     std::thread::spawn(move || {
         // started 事件移入 run_job：total 依 dmCopies 协商结果而定（驱动
         // 复份 = 页数；回退循环 = 页数 × 份数），协商完成前不可知。
-        let result = run_job(&app, &job_id, &printer, copies, paper.as_deref(), &pages, &flag);
+        let result = run_job(
+            &app,
+            &job_id,
+            &printer,
+            copies,
+            paper.as_deref(),
+            &pages,
+            &flag,
+        );
         remove_flag(&app, &job_id);
         match result {
             Ok(total) => emit(&app, &job_id, "done", total, total, printer),
@@ -220,18 +226,15 @@ enum JobError {
 
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateDCW, DeleteDC, DIB_RGB_COLORS, DM_COPIES,
-    DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER, DM_PAPERSIZE, DMPAPER_A3, DMPAPER_A4,
-    DMPAPER_LETTER, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT, GetDeviceCaps, HALFTONE, HDC, HORZRES,
-    PHYSICALOFFSETX, PHYSICALOFFSETY, ResetDCW, SRCCOPY, SetBrushOrgEx, SetStretchBltMode,
-    StretchDIBits, VERTRES,
+    CreateDCW, DeleteDC, GetDeviceCaps, ResetDCW, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DMORIENT_LANDSCAPE, DMORIENT_PORTRAIT,
+    DMPAPER_A3, DMPAPER_A4, DMPAPER_LETTER, DM_COPIES, DM_IN_BUFFER, DM_ORIENTATION, DM_OUT_BUFFER,
+    DM_PAPERSIZE, HALFTONE, HDC, HORZRES, PHYSICALOFFSETX, PHYSICALOFFSETY, SRCCOPY, VERTRES,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::Graphics::Printing::{ClosePrinter, DocumentPropertiesW, OpenPrinterW};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Storage::Xps::{
-    AbortDoc, DOCINFOW, EndDoc, EndPage, StartDocW, StartPage,
-};
+use windows_sys::Win32::Storage::Xps::{AbortDoc, EndDoc, EndPage, StartDocW, StartPage, DOCINFOW};
 
 #[cfg(target_os = "windows")]
 fn list_printers_impl() -> Result<Vec<PrinterInfo>, String> {
@@ -292,10 +295,9 @@ fn list_printers_impl() -> Result<Vec<PrinterInfo>, String> {
         )
     };
     if ok == 0 {
-        return Err(format!(
-            "枚举打印机失败（GetLastError={}）",
-            unsafe { GetLastError() }
-        ));
+        return Err(format!("枚举打印机失败（GetLastError={}）", unsafe {
+            GetLastError()
+        }));
     }
 
     let entries = unsafe {
@@ -312,7 +314,8 @@ fn list_printers_impl() -> Result<Vec<PrinterInfo>, String> {
                     n += 1;
                 }
                 Some(String::from_utf16_lossy(std::slice::from_raw_parts(
-                    e.pPrinterName, n,
+                    e.pPrinterName,
+                    n,
                 )))
             }
         })
@@ -395,7 +398,11 @@ fn decode_page(path: &str) -> Result<PageBitmap, JobError> {
         }
         other => return Err(JobError::Failed(format!("打印页色型不支持（{other:?}）"))),
     }
-    Ok(PageBitmap { width: w, height: h, bgra })
+    Ok(PageBitmap {
+        width: w,
+        height: h,
+        bgra,
+    })
 }
 
 /// GDI 作业主体。返回实际展开后的总页数（started/done 事件用）。份数优先
@@ -417,7 +424,9 @@ fn run_job(
     use windows_sys::Win32::Graphics::Printing::PRINTER_HANDLE;
 
     fn gdi_err(step: &str) -> String {
-        format!("{step} 失败（GetLastError={}）", unsafe { GetLastError() })
+        format!("{step} 失败（GetLastError={}）", unsafe {
+            GetLastError()
+        })
     }
 
     unsafe {
@@ -548,13 +557,12 @@ fn run_job(
                     // 个别驱动不支持运行中切向：ResetDC 失败不致命（本页按现
                     // 方向等比居中），回写 dm 保持与 DC 实态一致。
                     if ResetDCW(hdc, dm).is_null() {
-                        (*dm).Anonymous1.Anonymous1.dmOrientation = if want
-                            == DMORIENT_PORTRAIT as i16
-                        {
-                            DMORIENT_LANDSCAPE as i16
-                        } else {
-                            DMORIENT_PORTRAIT as i16
-                        };
+                        (*dm).Anonymous1.Anonymous1.dmOrientation =
+                            if want == DMORIENT_PORTRAIT as i16 {
+                                DMORIENT_LANDSCAPE as i16
+                            } else {
+                                DMORIENT_PORTRAIT as i16
+                            };
                     }
                 }
                 if StartPage(hdc) <= 0 {
@@ -575,7 +583,14 @@ fn run_job(
                     return Err(JobError::Failed(gdi_err("输出打印页")));
                 }
                 global_index += 1;
-                emit(app, job_id, "page", global_index, total, printer.to_string());
+                emit(
+                    app,
+                    job_id,
+                    "page",
+                    global_index,
+                    total,
+                    printer.to_string(),
+                );
             }
         }
         // ---- ⑤ 收册 ----

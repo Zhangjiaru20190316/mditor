@@ -740,10 +740,7 @@ pub(crate) fn http() -> &'static reqwest::Client {
                 }
                 let url = attempt.url();
                 if url.scheme() == "http"
-                    && attempt
-                        .previous()
-                        .iter()
-                        .any(|u| u.scheme() == "https")
+                    && attempt.previous().iter().any(|u| u.scheme() == "https")
                 {
                     return attempt.error("https→http downgrade blocked");
                 }

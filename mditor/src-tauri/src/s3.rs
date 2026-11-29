@@ -315,8 +315,7 @@ pub async fn s3_list(cfg: S3Config, prefix: String) -> Result<Vec<S3Object>, Str
 pub async fn s3_get(cfg: S3Config, key: String) -> Result<tauri::ipc::Response, String> {
     validate_key(&key)?;
     let store = build_store(&cfg)?;
-    let path = StorePath::parse(&key)
-        .map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
+    let path = StorePath::parse(&key).map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
     let meta = store
         .head(&path)
         .await
@@ -417,8 +416,7 @@ pub async fn s3_upload_file(
         .await
         .map_err(|e| err("006", format!("读取本地文件失败：{e}")))?;
     let store = build_store(&cfg)?;
-    let path = StorePath::parse(&key)
-        .map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
+    let path = StorePath::parse(&key).map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
     put_bytes(&store, &path, bytes, mtime_ms).await
 }
 
@@ -442,8 +440,7 @@ pub async fn s3_download_file(
     // 均在授权面内。
     crate::commands::ensure_fs_path_confined(&app, std::path::Path::new(&dest_path))?;
     let store = build_store(&cfg)?;
-    let path = StorePath::parse(&key)
-        .map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
+    let path = StorePath::parse(&key).map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
     let meta = store
         .head(&path)
         .await
@@ -518,8 +515,7 @@ pub async fn s3_download_file(
 pub async fn s3_delete(cfg: S3Config, key: String) -> Result<(), String> {
     validate_key(&key)?;
     let store = build_store(&cfg)?;
-    let path = StorePath::parse(&key)
-        .map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
+    let path = StorePath::parse(&key).map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
     store
         .delete(&path)
         .await
@@ -532,8 +528,7 @@ pub async fn s3_delete(cfg: S3Config, key: String) -> Result<(), String> {
 pub async fn s3_head(cfg: S3Config, key: String) -> Result<Option<S3Object>, String> {
     validate_key(&key)?;
     let store = build_store(&cfg)?;
-    let path = StorePath::parse(&key)
-        .map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
+    let path = StorePath::parse(&key).map_err(|e| err("006", format!("对象 key 非法：{e}")))?;
     match store.head(&path).await {
         Ok(m) => Ok(Some(to_s3_object(&m))),
         Err(object_store::Error::NotFound { .. }) => Ok(None),
