@@ -35,18 +35,29 @@ const api = async (path, init = {}) => {
 const ref = await api(`/repos/${REPO}/git/ref/heads/main`);
 const remoteSha = ref.object.sha;
 const localMain = (await git("rev-parse", "main")).trim();
-// 远端 tip 可能是 API 复刻 SHA（本地无此对象）——用 MDITOR_API_PUSH_BASE
-// 指定「已知已推送」的本地基准提交（缺省尝试直接 rev-list）。
+// 远端 tip 常是 API 复刻 SHA。注意：fetch 之后 origin/main 在本地也存在此
+// 对象，rev-list remoteSha..main 会「成功」并算出含已复刻提交的错误长链
+// （2026-11-29 曾把已推提交重复上推污染远端 main）。所以：设了
+// MDITOR_API_PUSH_BASE 就以它为准；没设时必须确认 remoteSha 是本地 main
+// 的祖先才允许直接 rev-list，否则拒绝并要求指定基准。
+const base = process.env.MDITOR_API_PUSH_BASE;
 let chain;
-try {
-  chain = (await git("rev-list", "--reverse", `${remoteSha}..${localMain}`))
+if (base) {
+  chain = (await git("rev-list", "--reverse", `${base}..${localMain}`))
     .trim()
     .split("\n")
     .filter(Boolean);
-} catch (e) {
-  const base = process.env.MDITOR_API_PUSH_BASE;
-  if (!base) throw e;
-  chain = (await git("rev-list", "--reverse", `${base}..${localMain}`))
+} else {
+  const remoteIsAncestor = await run("git", ["merge-base", "--is-ancestor", remoteSha, localMain], { cwd: ROOT })
+    .then(() => true)
+    .catch(() => false);
+  if (!remoteIsAncestor) {
+    throw new Error(
+      `远端 tip ${remoteSha.slice(0, 7)} 不是本地 main 的祖先（API 复刻 SHA）——` +
+        `请用 MDITOR_API_PUSH_BASE 指定已知已推送的本地基准提交`,
+    );
+  }
+  chain = (await git("rev-list", "--reverse", `${remoteSha}..${localMain}`))
     .trim()
     .split("\n")
     .filter(Boolean);
