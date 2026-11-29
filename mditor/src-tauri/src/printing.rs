@@ -216,6 +216,7 @@ fn emit(app: &AppHandle, job: &str, kind: &str, page: u32, total: u32, message: 
 
 /// 作业终态错误：Cancelled 走独立事件（不是失败）。
 enum JobError {
+    #[allow(dead_code)] // 仅 Windows 作业轮询路径构造；Linux 无此路径
     Cancelled,
     Failed(String),
 }
