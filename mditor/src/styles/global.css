@@ -1880,6 +1880,8 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
   top: 0;
   visibility: hidden;
   pointer-events: none;
+  /* R19：隔离尺内 DOM 替换，防止 replaceChildren 脏化外层 .milkdown/.ProseMirror 布局 */
+  contain: layout style;
 }
 /* R15 根修：克隆强制 visible 的覆盖必须赢过基础 c-v 规则——r14 版
  * `.cv-warm-ruler > *` 特异性只有 (0,1,0)，斗不过 data-big 基础规则的
@@ -1887,10 +1889,14 @@ html[data-motion="none"] .main.is-switching .mditor-editor-host {
  * 在浏览器渲染窗外）→ 量出来的永远是 3em=48 占位高（r15-exp2 克隆对照
  * 实验实锤：任意宽度下克隆恒 48，真实块 32/56）→ pin 全错。基础规则的
  * :not() 参数计入特异性实为 (0,4,0)，这里升到 (0,5,0)（多一层
- * .mditor-milkdown）恒胜，不靠源序侥幸；保留弱选择器兜底（非 data-big 档）。 */
+ * .mditor-milkdown）恒胜，不靠源序侥幸；保留弱选择器兜底（非 data-big 档）。
+ * R19：补齐 contain: layout style paint（对齐 content-visibility:auto 变现态
+ * 的完整 containment / BFC 语义，不含 size）——阻止 ul/ol 末项 li、blockquote
+ * 末项 p 的 margin-bottom 发生外边距折叠逸出克隆框（消灭列表块变现 +16px 跳变）。 */
 .mditor-editor-host[data-big] .mditor-milkdown .ProseMirror.cv-warm-ruler > *,
 .cv-warm-ruler > * {
   content-visibility: visible;
+  contain: layout style paint;
 }
 
 /* ---------- Sidebar data panels: read-only while a switch is in flight -----

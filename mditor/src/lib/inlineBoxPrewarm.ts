@@ -31,6 +31,7 @@ import type { EditorView } from "@milkdown/prose/view";
 import { peekCached } from "./katexCache";
 import { inlineBoxFor, noteInlineBox, lazyInlineMathEnabled, msSinceUserInput } from "./lazyInlineMath";
 import { mathPrewarmShouldYield } from "./mathCachePrewarm";
+import { isCvRestoreCoverActive } from "./cvMemory";
 
 interface InlineBoxPrewarmCfg {
   on: boolean;
@@ -132,7 +133,7 @@ export function startInlineBoxPrewarm(view: EditorView): void {
       if (view.isDestroyed) return dropSizer();
       if (!lazyInlineMathEnabled()) return dropSizer();
       if (readCfg().on !== true) return dropSizer();
-      if (mathPrewarmShouldYield(msSinceUserInput())) {
+      if (mathPrewarmShouldYield(msSinceUserInput()) || isCvRestoreCoverActive()) {
         scheduleIdle(step);
         return;
       }

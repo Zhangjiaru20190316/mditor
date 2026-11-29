@@ -1,44 +1,33 @@
-// 内容寻址的 content-visibility 高度记忆（大文档「页面自己动」根修）。
+// 内容寻址的 content-visibility 高度记忆（大文档滚动卡顿/抖动根治，R19 架构重构）。
 //
-// 根因（2026-08-22 浏览器复现实锤，r2.phaseA/B 证据链）：big 模式对
-// ProseMirror 顶层块启用 content-visibility:auto + contain-intrinsic-size:
-// auto 3em（global.css）。Chromium 对离开视口相关区的块会驱逐 last
-// remembered size —— 同一 DOM 元素在「3em 占位 ↔ 真实高度」间往返：
-//   * 滚动经过：块身后塌缩 -64px（H2 112→48）、图片变现 +472px —— 用户所
-//     见 ±N 成对震荡（92 次）的全部来源；PM 顶层块零替换（pm.childlist=0，
-//     H1 无罪），stamp/图片属性循环都不是触发源；
-//   * 大纲平滑跳转：沿路成批变现（单次 123 个 layout:height），文档总高
-//     在飞行中涨 15k+ px，动画目的地按起跳时占位高度计算 → 落点差
-//     14633px，落定后内容再位移 15389px。
+// R19 核心架构纠偏（解释为何 R14-R18 五轮修补仍卡顿/抖动）：
+//   1. 彻底移除 ProseMirror DecorationSet 通道：prosemirror-view 的
+//      DecorationSet.forChild 对每个顶层块线性扫描全部 this.local（11,629 块 ×
+//      11,629 装饰 ≈ 1.35×10⁸ 次循环），每次 view.dispatch(rebuild-slice) 阻塞
+//      主线程 150-575ms（R18 主臂 A 实测 frame p50=154-325ms、longtask 228 次），
+//      叠加 startSlicedRebuild 不让路滚动，将帧率压死在 3-6 FPS。
+//      改为暂停 view.domObserver（与 useAnnotationMarkers 生产级 withPmObserver-
+//      Paused 同源，prosemirror-view 自身 switchEditable/focus 亦用同款模式，且
+//      patchAttributes 永不抹除外部 CSS 属性）直接写 el.style.setProperty
+//      ("contain-intrinsic-size", ...)：单批 50 块耗时 ~0.05ms（提速 3000×+），
+//      同时彻底消除大文档打字时的装饰对账开销。
+//   2. 修正 CSS Sizing 4 content-box 语义：contain-intrinsic-size 恒定指定
+//      content-box 尺寸（与 box-sizing:border-box 无关），浏览器在 skipped 态
+//      会自动叠加 padding + border。旧版直接写入 offsetHeight（border-box）导致
+//      全篇 p 变现缩 -8px、h1-h6 缩 -4px、blockquote 缩 -12px、pre 缩 -26px；
+//      同时 .cv-warm-ruler > * 补齐 contain: layout style paint（对齐 c-v:auto
+//      变现态 BFC，消灭 ul/ol 末项 li margin 折叠导致的 +16px 跳变）。
+//   3. 同帧落 pin + 跳过态公式预绘 + 上滚滞回（Hysteresis）：零 150ms 防抖、
+//      量测后同 rAF 帧一次性写 DOM 并对跳过态块零布局开销预绘已缓存公式
+//      （paintCachedMathInBlock），上滚带全覆满时直接早退不写 scrollTop（不再
+//      每滚一格打断 Chromium 合成线程平滑滚轮动画）；深位置跳转同样触发上方优先
+//      恢复覆盖。
 //
-// 根修：给每个顶层块装饰「按内容寻址的真实高度」——
-//   contain-intrinsic-size: <w>px <h>px（inline style，由 PM decoration
-//   承载，PM 自己写入 DOM，无 DOMObserver 战争）。占位 = 真实 → 变现/
-//   塌缩的 delta ≈ 0，震荡消失、跳转目的地按真实高度计算。
-// 高度来源（四层）：
-//   1. 加载后空闲预热（startCvPrewarm）：视口优先、先下后上，按时间预算
-//      分批用克隆量测尺量高记表（R15 起零 PM 派发零强制渲染——旧「visible
-//      批 + 哨兵补偿」链的三宗罪见 runPrewarm 头注）；大跳转落位后以新视
-//      口带自动重排序；等 webfont 上屏后开量。
-//   2. 视口学习（plugin view）：文档变化/滚动后节流量取视口带内已渲染块
-//      的真实高度（二分定位，O(log n + k)），持续修正。
-//   3. 会话级内容寻址表（Map<hash,{w,h}>）：键 = FNV-1a(node 类型 + 文本)，
-//      同内容任何位置同高度；跨编辑器重建存活（内存守护 recreate 后无需
-//      重新预热）。
-//   4. R14 带内高度预取（armCvWarm）：滚动方向前方预测带 + idle 双侧带的
-//      未学块克隆量测（cv-warm-ruler 隐形尺，零布局扰动；R15 起量测含行内
-//      公式终态化——缓存真身/锁盒/缺则不入表），装饰经目标切片
-//      （rebuild-slice 拆平分段派发 + 段级同步补偿）落地：上方带在用户到
-//      达前从未被覆盖，浏览器渲染窗（≈1250px）变现 3em↔真实高度差直接平
-//      移视口（r14 基线 up 31-55 跳位帧 vs down 5）；带内先学后到 = 变现
-//      delta≈0。见文末 R14/R15 段。
-// 纪律：绝不直接写 PM 管辖 DOM（decoration 是 PM 官方通道）；全入口
-// try/catch；预热分块让出主线程；表容量有上限。
+// 纪律：所有写入 PM 管辖 DOM 样式均包在 view.domObserver.stop/start 暂停窗内且
+// 在 IME 组合态（view.composing）让位；全入口 try/catch；预热分块让出主线程；
+// 表容量有上限。
 
 import { Plugin, PluginKey } from "@milkdown/prose/state";
-import type { Transaction } from "@milkdown/prose/state";
-import { ReplaceStep } from "@milkdown/prose/transform";
-import { Decoration, DecorationSet } from "@milkdown/prose/view";
 import type { EditorView } from "@milkdown/prose/view";
 import type { Node as PMNode } from "@milkdown/prose/model";
 import { $prose } from "@milkdown/utils";
@@ -50,7 +39,11 @@ import {
   matchExpectedScrollWrite,
 } from "./scrollDebug";
 import { peekCached, renderToStringCached } from "./katexCache";
-import { inlineBoxFor, prioritizeRestoreBandMath } from "./lazyInlineMath";
+import {
+  inlineBoxFor,
+  paintCachedMathInBlock,
+  prioritizeRestoreBandMath,
+} from "./lazyInlineMath";
 
 /* -------------------------------------------------------------------------- */
 /* 纯逻辑：内容寻址高度表（可单测）                                             */
@@ -76,15 +69,13 @@ export function cvHash(type: string, text: string): string {
   return (h >>> 0).toString(36);
 }
 
-/** 记录一条高度。返回 true 表示新增或数值变化（调用方据此重建装饰）。 */
+/** 记录一条高度（content-box）。返回 true 表示新增或数值变化。 */
 let lastRelearnEmitAt = 0;
 export function noteCvSize(hash: string, w: number, h: number): boolean {
   try {
     if (!hash || !(w > 0) || !(h >= 0)) return false;
     const prev = store.get(hash);
     if (prev && Math.abs(prev.w - w) < 2 && Math.abs(prev.h - h) < 2) return false;
-    // R5 观测：既有条目被大幅改写（弹跳波定位器——学得值摇摆的写入方与
-    // 时刻）。info 级 + 1s 限流，不弹告警卡。
     if (prev && Math.abs(prev.h - h) > 10) {
       const now = performance.now();
       if (now - lastRelearnEmitAt > 1000) {
@@ -107,7 +98,6 @@ export function noteCvSize(hash: string, w: number, h: number): boolean {
       }
     }
     if (!prev && store.size >= CV_STORE_CAP) {
-      // Map 保持插入序：淘汰最旧一半（重新 set 不刷新顺序，近似 LRU 够用）。
       const drop = store.size - (CV_STORE_CAP >> 1);
       let i = 0;
       for (const k of store.keys()) {
@@ -130,12 +120,7 @@ export function cvStoreSize(): number {
   return store.size;
 }
 
-/** R5 Fix-D：视口学习的 webfont 门控。预热侧早有 waitForFonts 防御
- *  （fallback 度量会让高度表整批错误——P0-3），但 learnVisibleSizes 没有：
- *  开档字体加载窗内测得紧凑高度（实测 32px）写入表，预热后测真值（81px）
- *  再改写——32↔81 乒乓即弹跳波（cv.relearn 观测：learnVisibleSizes 在切回
- *  scrollTop=0 相位反复改写既有条目）。字体就绪前视口学习让位（高度先由
- *  等字体的预热供给）。 */
+/** R5 Fix-D：视口学习的 webfont 门控。字体就绪前不学，防 fallback 度量污染高度表。 */
 let cvFontsReady = typeof document !== "undefined" && document.fonts?.status === "loaded";
 try {
   if (typeof document !== "undefined" && document.fonts?.ready) {
@@ -157,11 +142,67 @@ export function cvClearStore(): void {
   store.clear();
 }
 
-/** 装饰用的 inline style（双值：宽占位 + 高占位）。 */
+/** 装饰用的完整 inline style 字符串（整数 px，保持既有测试/工具兼容）。 */
 export function intrinsicStyleOf(w: number, h: number): string {
   const ww = Math.max(1, Math.round(w));
   const hh = Math.max(0, Math.round(h));
   return `contain-intrinsic-size: ${ww}px ${hh}px`;
+}
+
+/** R19：写入 DOM `contain-intrinsic-size` 的属性值（保留 0.1px 亚像素精度，
+ *  配合 content-box 扣减实现变现 dh ≈ 0.0px）。 */
+function intrinsicValueOf(w: number, h: number): string {
+  const ww = Math.max(1, Math.round(w * 10) / 10);
+  const hh = Math.max(0, Math.round(h * 10) / 10);
+  return `${ww}px ${hh}px`;
+}
+
+/** 边框宽度（px）：`none`/`hidden` 样式按规范取 0（计算样式可能回 "0px" 以外的medium 默认值）。 */
+function borderPxOf(style: string, width: string): number {
+  return style === "none" || style === "hidden" ? 0 : parseFloat(width) || 0;
+}
+
+/** 纵向 padding + border 合计（px）。 */
+function verticalPadBorderOf(cs: CSSStyleDeclaration): number {
+  return (
+    (parseFloat(cs.paddingTop) || 0) +
+    (parseFloat(cs.paddingBottom) || 0) +
+    borderPxOf(cs.borderTopStyle, cs.borderTopWidth) +
+    borderPxOf(cs.borderBottomStyle, cs.borderBottomWidth)
+  );
+}
+
+/** R19：计算元素用于 `contain-intrinsic-size` 的 content-box 尺寸。
+ *  CSS Sizing 4 规范：contain-intrinsic-size 始终指定 content-box 尺寸（即使
+ *  box-sizing: border-box），浏览器在 content-visibility:auto 跳过态会自动
+ *  叠加 padding + border。减去 padding/border 后，skipped 态与变现态高度严格
+ *  一致（消灭 p -8px / h1-h6 -4px / blockquote -12px / pre -26px 缩水族）。 */
+export function measureContentBox(el: HTMLElement): CvSize | null {
+  try {
+    const r = el.getBoundingClientRect();
+    const bw = r.width > 0 ? r.width : el.offsetWidth;
+    const bh = r.height > 0 ? r.height : el.offsetHeight;
+    if (!(bw > 0)) return null;
+    let padBorderX = 0;
+    let padBorderY = 0;
+    try {
+      const cs = window.getComputedStyle(el);
+      padBorderX =
+        (parseFloat(cs.paddingLeft) || 0) +
+        (parseFloat(cs.paddingRight) || 0) +
+        borderPxOf(cs.borderLeftStyle, cs.borderLeftWidth) +
+        borderPxOf(cs.borderRightStyle, cs.borderRightWidth);
+      padBorderY = verticalPadBorderOf(cs);
+    } catch {
+      /* 无样式计算环境退回 0 */
+    }
+    return {
+      w: Math.max(1, Math.round((bw - padBorderX) * 10) / 10),
+      h: Math.max(0, Math.round((bh - padBorderY) * 10) / 10),
+    };
+  } catch {
+    return null;
+  }
 }
 
 /* -------------------------------------------------------------------------- */
@@ -170,141 +211,369 @@ export function intrinsicStyleOf(w: number, h: number): string {
 
 const hashCache = new WeakMap<PMNode, string>();
 
-function hashNode(node: PMNode): string {
+/** R19：结构与原子节点感知的内容指纹。
+ *  ProseMirror 的 node.textContent 会忽略行内原子节点（math_inline / image /
+ *  hardbreak）与块级结构边界（list_item / table_row / table_cell）及影响字号
+ *  高度的属性（heading.level / code_block.language / math_block.value），导致
+ *  全篇独立公式段落（node.textContent === ""）全部碰撞到同一哈希 1q6zwe3、
+ *  不同公式块互相覆盖 pin 引发 ±24px 变现跳变。
+ *  纯文本单层块（无非文本子节点与高度属性）保持与 node.textContent 完全一致。 */
+function nodeFingerprint(node: PMNode): string {
+  const attrs = node.attrs as Record<string, unknown> | null | undefined;
+  const level = attrs?.level;
+  const lang = attrs?.language;
+  const topVal = attrs?.value;
+  const topSrc = attrs?.src;
+  let simple =
+    node.isTextblock &&
+    level == null &&
+    !lang &&
+    topVal == null &&
+    topSrc == null;
+  if (simple) {
+    for (let i = 0; i < node.childCount; i++) {
+      if (!node.child(i).isText) {
+        simple = false;
+        break;
+      }
+    }
+  }
+  if (simple) return node.textContent;
+
+  const parts: string[] = [];
+  if (level != null) parts.push(`@L${String(level)}`);
+  if (typeof lang === "string" && lang.length > 0) parts.push(`@lang=${lang}`);
+  if (typeof topVal === "string" && topVal.length > 0) parts.push(`@v=${topVal}`);
+  if (typeof topSrc === "string" && topSrc.length > 0) parts.push(`@s=${topSrc}`);
+  const walk = (n: PMNode): void => {
+    if (n.isText) {
+      if (n.text) parts.push(n.text);
+      return;
+    }
+    if (n.isLeaf) {
+      const a = n.attrs as Record<string, unknown> | null | undefined;
+      parts.push(`\u001d${n.type.name}`);
+      if (typeof a?.value === "string") parts.push(`:${a.value}`);
+      else if (typeof a?.src === "string") parts.push(`:${a.src}`);
+      return;
+    }
+    if (n !== node) parts.push(`\u001e${n.type.name}`);
+    for (let i = 0; i < n.childCount; i++) {
+      walk(n.child(i));
+    }
+  };
+  walk(node);
+  return parts.join("");
+}
+
+export function hashNode(node: PMNode): string {
   let h = hashCache.get(node);
   if (h === undefined) {
-    h = cvHash(node.type.name, node.textContent);
+    h = cvHash(node.type.name, nodeFingerprint(node));
     hashCache.set(node, h);
   }
   return h;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 装饰构建                                                                    */
+/* R19：受控直写 DOM（暂停 view.domObserver，彻底绕开 DecorationSet O(N×M)）    */
 /* -------------------------------------------------------------------------- */
 
-function buildDecos(doc: PMNode): DecorationSet {
-  const decos: Decoration[] = [];
-  doc.forEach((node, offset) => {
-    const size = cvSizeFor(hashNode(node));
-    if (!size) return;
-    decos.push(
-      Decoration.node(offset, offset + node.nodeSize, {
-        style: intrinsicStyleOf(size.w, size.h),
-      })
-    );
-  });
-  return DecorationSet.create(doc, decos);
+type PmViewWithObserver = EditorView & {
+  domObserver?: { stop(): void; start(): void };
+};
+
+/** 在暂停 ProseMirror DOMObserver 窗口内执行 DOM 样式写入；IME 组合态让位。
+ *  返回 true 表示已执行，false 表示因 composing/断连让位。 */
+export function withViewObserverPaused(view: EditorView | null, fn: () => void): boolean {
+  if (!view || !view.dom?.isConnected) return false;
+  if (view.composing) return false;
+  const obs = (view as PmViewWithObserver).domObserver;
+  if (!obs || typeof obs.stop !== "function" || typeof obs.start !== "function") {
+    fn();
+    return true;
+  }
+  obs.stop();
+  try {
+    fn();
+  } finally {
+    obs.start();
+  }
+  return true;
 }
 
-/**
- * R2 分片重建的区间替换：清掉 [fromPos,toPos) 内的旧装饰，重算并加回。
- * 区间外的装饰对象实例原样保留（区别于 buildDecos 的全量新集——那会让
- * prosemirror-view 对全部顶层块重做装饰对账，1MB 档 300-500ms 单长任务）。
- */
-function updateSlice(
-  decos: DecorationSet,
-  doc: PMNode,
-  fromPos: number,
-  toPos: number
-): DecorationSet {
-  const fresh: Decoration[] = [];
-  doc.forEach((node, offset) => {
-    if (offset < fromPos || offset >= toPos) return;
-    const size = cvSizeFor(hashNode(node));
-    if (!size) return;
-    fresh.push(
-      Decoration.node(offset, offset + node.nodeSize, {
-        style: intrinsicStyleOf(size.w, size.h),
-      })
-    );
-  });
-  // 本版本 prosemirror-view 的 DecorationSet 无 update()——用 find+remove+add
-  // 组合实现区间替换（remove 按对象引用删，区间外实例原样保留）。
-  // find 的命中是「相触即中」——切片边界上邻居块的装饰也会被扫进来；
-  // 直接 remove 会把它删掉且本片不会补回（它不在片内）。按装饰起点严格
-  // 过滤到 [fromPos, toPos)。
-  const stale = decos
-    .find(fromPos, toPos)
-    .filter((d) => d.from >= fromPos && d.from < toPos);
-  const next = stale.length ? decos.remove(stale) : decos;
-  return fresh.length ? next.add(doc, fresh) : next;
+/** 将 content-box 占位尺寸写入块元素的内联 `contain-intrinsic-size`。
+ *  值未变时跳过（避免无意义样式脏化）；返回是否实际写入。 */
+export function applyPinToEl(el: HTMLElement, w: number, h: number): boolean {
+  const next = intrinsicValueOf(w, h);
+  if (el.style.getPropertyValue("contain-intrinsic-size") === next) return false;
+  el.style.setProperty("contain-intrinsic-size", next);
+  return true;
+}
+
+/** 判断块是否是尚未挂载的 code/math 代码块占位（占位态不污染永久高度表）。 */
+function isUnmountedCodePlaceholder(el: Element): boolean {
+  return (
+    el.classList.contains("milkdown-code-block") &&
+    el.querySelector(":scope > pre.milkdown-code-block-placeholder") !== null
+  );
+}
+
+/** R20：已加高度预留的元素。弱集合做归属判定（只撤自己写的 min-height，不碰
+ *  组件/用户设的同名属性）；强集合只给「清理已脱离文档的元素」用——预留撤掉或
+ *  元点脱离文档（每次水合开头清一次）即出集，不会滞留。 */
+const reservedEls = new WeakSet<HTMLElement>();
+const reservedLive = new Set<HTMLElement>();
+
+function removeCodeBlockReserve(el: HTMLElement): void {
+  el.style.removeProperty("min-height");
+  reservedEls.delete(el);
+  reservedLive.delete(el);
+}
+
+/** R20：元素上是否有本模块写的高度预留（未挂载公式块的 min-height）。 */
+export function hasCodeBlockReserve(el: Element): boolean {
+  return reservedEls.has(el as HTMLElement);
+}
+
+/** R20：清掉已脱离文档的元素上的高度预留记账（节点视图被销毁时不会再经过
+ *  写入口）。返回清掉的个数。 */
+export function pruneCodeBlockReserves(): number {
+  let n = 0;
+  for (const el of reservedLive) {
+    if (!el.isConnected) {
+      reservedEls.delete(el);
+      reservedLive.delete(el);
+      n++;
+    }
+  }
+  return n;
+}
+
+/** R20：未挂载占位的高度预留值换算——pin 是 content-box 高度，min-height 按
+ *  元素自身 box-sizing 解释（border-box 时要叠加纵向 padding + border）。纯函数。 */
+export function reserveMinHeightOf(contentBoxH: number, boxSizing: string, padBorderY: number): number {
+  const v = boxSizing === "border-box" ? contentBoxH + padBorderY : contentBoxH;
+  return Math.max(0, Math.round(v * 10) / 10);
+}
+
+/** R20：代码/公式块未挂载期间的高度预留。
+ *  块级公式（Crepe 改写成 code_block）的 pin 取自挂载后的真实高度，但
+ *  `contain-intrinsic-size` 只在 c-v 跳过态生效：块一变现而尚未挂载，占位 pre
+ *  的自然高度只有几十 px——整块塌陷，等预挂载/IO 把它挂上再弹回。R20 真值探针
+ *  （真实滚轮，切回标签后 0.3s 上滚）逐帧实锤：三个公式块 167/167/116→59/75/59
+ *  →167/167/148px，视口整屏 −236 / +128 / −81px 三连跳，全部落在首滚头几格里。
+ *  修法：未挂载期间给块加 `min-height` = pin 的盒高，使「跳过 / 变现未挂载 /
+ *  挂载」三态等高；占位 pre 消失（挂载完成）即撤掉，由真实内容定高。
+ *  返回是否改了 DOM（调用方据此判定这次写入有没有可能造成位移）。 */
+function syncCodeBlockReserve(el: HTMLElement, h: number): boolean {
+  try {
+    if (isUnmountedCodePlaceholder(el)) {
+      const cs = window.getComputedStyle(el);
+      const next = `${reserveMinHeightOf(h, cs.boxSizing, verticalPadBorderOf(cs))}px`;
+      if (el.style.getPropertyValue("min-height") === next) return false;
+      el.style.setProperty("min-height", next);
+      reservedEls.add(el);
+      reservedLive.add(el);
+      return true;
+    }
+    if (reservedEls.has(el)) {
+      removeCodeBlockReserve(el);
+      return true;
+    }
+  } catch {
+    /* never throw */
+  }
+  return false;
+}
+
+/** 落 pin 的统一写入口（所有写路径经此）：pin + 未挂载公式块的高度预留。
+ *  返回是否动了 DOM（pin 或预留任一变化都算——预留同样会改块高）。 */
+function writePinToEl(el: HTMLElement, w: number, h: number): boolean {
+  const pinned = applyPinToEl(el, w, h);
+  return syncCodeBlockReserve(el, h) || pinned;
 }
 
 /* -------------------------------------------------------------------------- */
-/* 插件（decoration 承载 + 视口学习调度）                                       */
+/* 插件（R19：零 DecorationSet 负载 + 受控直写水合 + 视口学习调度）              */
 /* -------------------------------------------------------------------------- */
 
-type CvMeta =
-  | { type: "learned" }
-  | { type: "rebuild-slice"; from: number; to: number }
-  | { type: "rebuild-end" };
-
-export const cvIntrinsicKey = new PluginKey<DecorationSet>("mditor-cv-intrinsic");
+export const cvIntrinsicKey = new PluginKey<null>("mditor-cv-intrinsic");
 
 /** 学习节流：文档变化/触发后的最小量取间隔（ms）。 */
 const LEARN_MIN_INTERVAL = 300;
-/** 学习到新高度后，装饰重建 dispatch 的防抖（ms）。 */
-const REBUILD_DEBOUNCE = 350;
-/** docChanged 后「延迟整体重建」的防抖（ms）：apply 只做 O(变更) 的增量映射，
- *  停顿超过此窗口才补一次整树重建——修复 map 语义丢不掉的装饰（撤销重做/
- *  粘贴已知尺寸块经删除映射后不会复活）。打字连击期间永不触发；224KB 档
- *  重建 ~2ms、1MB 档 ~300-500ms，落在停键后的空闲段。 */
-const REBUILD_AFTER_EDIT_DEBOUNCE = 1200;
-/** 视口带学习余量（px）：视口上下各扩这么多仍算「已渲染」。 */
-const LEARN_MARGIN = 600;
+/** 初始水合同步覆盖带宽（px）：视口上下此范围内已知块立即同步挂 pin。 */
+const HYDRATE_SYNC_BAND_PX = 3200;
+/** 空闲水合单拍时间预算（ms）。 */
+const HYDRATE_IDLE_BUDGET_MS = 3;
 
 let learnTimer: number | null = null;
-let rebuildTimer: number | null = null;
-/** 自上次整树重建后文档是否被编辑过（apply 置位；重建 dispatch 后清除）。 */
-let editSinceRebuild = false;
 let lastLearnAt = 0;
+let hydrateGen = 0;
 
 function scheduleLearn(view: EditorView, delay = 0): void {
   if (learnTimer != null) return;
   learnTimer = window.setTimeout(() => {
     learnTimer = null;
-    try {
-      if (!view.dom.isConnected) return;
-      lastLearnAt = performance.now();
-      if (learnVisibleSizes(view)) scheduleRebuild(view);
-    } catch {
-      /* 诊断/优化永不抛错 */
-    }
+    window.requestAnimationFrame(() => {
+      try {
+        if (!view.dom.isConnected) return;
+        lastLearnAt = performance.now();
+        learnVisibleSizes(view);
+      } catch {
+        /* 诊断/优化永不抛错 */
+      }
+    });
   }, delay);
 }
 
-/** 整树重建的调度入口（R2：分片推进）。两种来源共用一个定时器：学习到
- *  新高度（REBUILD_DEBOUNCE）与编辑停顿（REBUILD_AFTER_EDIT_DEBOUNCE）。
- *  尾随语义：新调度重置挂起定时器——打字连击期间永不触发。到点后不再单笔
- *  dispatch 整树（1MB 档 buildDecos+视图对账是一次 300-500ms 长任务），而是
- *  按块区间分片：每片一次 idle 回调、8ms 预算、DecorationSet.update 局部
- *  替换（未触碰区间的装饰对象保持实例稳定，视图对账只看变更区间）。 */
-function scheduleRebuild(view: EditorView, delay = REBUILD_DEBOUNCE): void {
-  if (rebuildTimer != null) window.clearTimeout(rebuildTimer);
-  rebuildTimer = window.setTimeout(() => {
-    rebuildTimer = null;
-    try {
-      if (!view.dom.isConnected) return;
-      startSlicedRebuild(view);
-    } catch {
-      /* never throw */
-    }
-  }, delay);
+/** 经 view.nodeDOM(pos) 精确取顶层块本体，避开 Crepe 顶层 widget 错位。 */
+function topLevelNodeOf(view: EditorView, el: Element): PMNode | null {
+  try {
+    const pos = view.posAtDOM(el, 0);
+    const $p = view.state.doc.resolve(pos);
+    if ($p.depth < 1) return null;
+    const nodePos = $p.before(1);
+    if (view.nodeDOM(nodePos) !== el) return null;
+    return $p.node(1);
+  } catch {
+    return null;
+  }
 }
 
-/** 分片重建的代际令牌：新的重建序列（或销毁）取代旧循环。 */
-let rebuildGen = 0;
-/** 分片重建单步的块数上限（自适应前的起始值；8ms 预算断片）。 */
-const REBUILD_SLICE_BLOCKS = 400;
+/** R19：判定元素自身是否处于 content-visibility:auto 跳过态。
+ *  CSSOM-View 规范细节：`el.checkVisibility({ contentVisibilityAuto: true })`
+ *  只检查**祖先**是否跳过内容——对挂着 `content-visibility: auto` 的块自身恒返
+ *  true，必须检查其子元素（`firstElementChild.checkVisibility`）或文本节点的
+ *  Range 盒高（跳过态子树不生成布局盒，非空文本 Range 高度为 0）。跳过态块
+ *  的 gBCR 是 3em 占位高（p=56px / h3=100px），绝对不可写入 store。 */
+export function isCvSkipped(el: Element): boolean {
+  try {
+    const checkFn = (
+      el as { checkVisibility?: (opts?: { contentVisibilityAuto?: boolean }) => boolean }
+    ).checkVisibility;
+    if (typeof checkFn !== "function") return false;
+    if (checkFn.call(el, { contentVisibilityAuto: true }) === false) return true;
+    const child = el.firstElementChild as
+      | (Element & { checkVisibility?: (opts?: { contentVisibilityAuto?: boolean }) => boolean })
+      | null;
+    if (child && typeof child.checkVisibility === "function") {
+      if (child.checkVisibility({ contentVisibilityAuto: true }) === false) return true;
+    }
+    if (!child && el.firstChild && (el.textContent ?? "").trim().length > 0) {
+      const range = el.ownerDocument?.createRange?.();
+      if (range && typeof range.getBoundingClientRect === "function") {
+        range.selectNodeContents(el);
+        const rr = range.getBoundingClientRect();
+        if (rr.height === 0 && rr.width === 0) return true;
+      }
+    }
+  } catch {
+    /* fallback */
+  }
+  return false;
+}
 
-/** 分片整树重建：按块区间推进 rebuild-slice meta。文档被编辑（doc 引用
- *  变化）即中止——增量映射已保持可用，下一次停顿重来。 */
-function startSlicedRebuild(view: EditorView): void {
-  const gen = ++rebuildGen;
+/** 量取视口内新编辑/宽度变化块的 content-box 高度，记表并直接刷新内联 pin。
+ *  R19 彻底防 3em 污染：
+ *  1) 恢复梯子飞行期（smoothJump）不学；
+ *  2) 严格限定在可见视口 [viewTop, viewBottom] 内；
+ *  3) 已有同宽记录（未编辑块）直接跳过，不反复覆写；
+ *  4) 新编辑/宽度变化块统一经强制 content-visibility:visible 的克隆尺量测
+ *     （warmMeasureByCloneSize），物理上杜绝读取 c-v:auto 跳过态 3em 占位高
+ *     （彻底根除 cv.relearn 40→96 / 24→48）。 */
+function learnVisibleSizes(view: EditorView): boolean {
+  if (!cvFontsReady) return false;
+  const host = findWarmHost();
+  if (host && host.dataset.smoothJump !== undefined) return false;
+  const dom = view.dom as HTMLElement;
+  const kids = dom.children;
+  const n = kids.length;
+  if (n === 0) return false;
+  const vh = window.innerHeight;
+  const hostRect = host ? host.getBoundingClientRect() : null;
+  const viewTop = hostRect && hostRect.height > 0 ? hostRect.top : 0;
+  const viewBottom = hostRect && hostRect.height > 0 ? hostRect.bottom : vh;
+  const rulerW = resolveRulerWidth(hostRect?.width || dom.clientWidth || 800);
+  if (!(rulerW > 0)) return false;
+  let lo = 0;
+  let hi = n - 1;
+  let i0 = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const r = kids[mid].getBoundingClientRect();
+    if (r.bottom > viewTop) {
+      i0 = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  if (i0 < 0) return false;
+  const updates: { el: HTMLElement; w: number; h: number }[] = [];
+  for (let i = i0; i < n; i++) {
+    const el = kids[i] as HTMLElement;
+    const r = el.getBoundingClientRect();
+    if (r.top >= viewBottom) break;
+    if (r.width === 0) continue;
+    const node = topLevelNodeOf(view, el);
+    if (!node) continue;
+    const hash = hashNode(node);
+    const prev = cvSizeFor(hash);
+    // 已有同宽记录（未编辑块，仅由 sync-heading-id 等属性事务触发）：跳过
+    if (prev && Math.abs(prev.w - r.width) < 4 && el.style.getPropertyValue("contain-intrinsic-size")) {
+      continue;
+    }
+    if (isUnmountedCodePlaceholder(el)) continue;
+    // 经强制 content-visibility:visible 的克隆尺量取终态 content-box，绝不误读 3em 占位
+    const box = warmMeasureByCloneSize(el, node, rulerW, FINALIZE_COLD_MAX_SCROLL);
+    if (box && box !== "budget") {
+      updates.push({ el, w: box.w, h: box.h });
+    }
+  }
+  if (updates.length > 0) {
+    withViewObserverPaused(view, () => {
+      for (const u of updates) writePinToEl(u.el, u.w, u.h);
+    });
+    return true;
+  }
+  return false;
+}
+
+/** R19：由 blockPreMount 在代码块/公式块挂载定型后调用——以真实渲染态的
+ *  content-box 尺寸刷新高度表与元素内联 pin，防滚离再滚回时塌回占位高。 */
+export function refreshCvPinForBlock(el: HTMLElement): boolean {
+  try {
+    const view = warmView;
+    if (!view || !view.dom.isConnected || !el.isConnected) return false;
+    if (!cvFontsReady) return false;
+    if (isUnmountedCodePlaceholder(el) || isCvSkipped(el)) return false;
+    const box = measureContentBox(el);
+    if (!box) return false;
+    const node = topLevelNodeOf(view, el);
+    if (node) noteCvSize(hashNode(node), box.w, box.h);
+    let wrote = false;
+    withViewObserverPaused(view, () => {
+      wrote = writePinToEl(el, box.w, box.h);
+    });
+    return wrote;
+  } catch {
+    return false;
+  }
+}
+
+/** R19：整篇载入 / 切回标签时的已知高度快速水合（零 ProseMirror dispatch）。
+ *  ① 立即同步把视口 ±3200px 带内命中 store 的块挂上 pin（<0.5ms）；
+ *  ② 其余块按 3ms 预算在空闲帧直写 DOM（每批走统一哨兵补偿 applyPinBatchWithComp，
+ *     并在滚动/恢复梯子/覆盖窗期间让路）。 */
+export function hydrateKnownPins(view: EditorView): void {
+  const gen = ++hydrateGen;
+  pruneCodeBlockReserves(); // 整篇载入/替换正是旧节点视图成批销毁的时刻
+  if (store.size === 0 || !view.dom?.isConnected) return;
   const doc0 = view.state.doc;
   const total = doc0.childCount;
-  // 顶层块位置表（分片期间的稳定索引）
+  if (total === 0) return;
+
   const posOf: number[] = new Array(total);
   {
     let pos = 0;
@@ -313,225 +582,161 @@ function startSlicedRebuild(view: EditorView): void {
       pos += doc0.child(i).nodeSize;
     }
   }
-  let i = 0;
-  // 自适应片大小：dispatch（含视图对账）实测可超纯装饰构建耗时数倍，
-  // 超预算即减半下片（同 prewarm nextChunkSize 思想），下限 25 块。
-  let chunk = REBUILD_SLICE_BLOCKS;
+
+  // ① 视口 ±HYDRATE_SYNC_BAND_PX 同步直写（仅当 smoothJump 不在位或处于文档顶，
+  //    避免打扰恢复梯子的 untouched 判据；梯子飞行期由 prewarmRestoreCover 接管）。
+  const host = findWarmHost();
+  const kids = view.dom.children;
+  const vh = typeof window !== "undefined" ? window.innerHeight || 800 : 800;
+  const hostTop = host ? host.getBoundingClientRect().top : 0;
+  const hostBottom = host ? host.getBoundingClientRect().bottom || vh : vh;
+  const syncItems: PinItem[] = [];
+  if (kids.length > 0 && (!host || host.dataset.smoothJump === undefined)) {
+    const ai = warmAnchorIdx(kids, hostTop);
+    const center = ai >= 0 ? ai : 0;
+    // 向上扫 HYDRATE_SYNC_BAND_PX
+    for (let i = center - 1; i >= 0; i--) {
+      const el = kids[i] as HTMLElement;
+      const r = el.getBoundingClientRect();
+      if (r.height > 0 && r.bottom <= hostTop - HYDRATE_SYNC_BAND_PX) break;
+      const node = topLevelNodeOf(view, el);
+      if (!node) continue;
+      const size = cvSizeFor(hashNode(node));
+      if (size) syncItems.push({ el, w: size.w, h: size.h });
+    }
+    // 向下扫视口 + HYDRATE_SYNC_BAND_PX
+    for (let i = center; i < kids.length; i++) {
+      const el = kids[i] as HTMLElement;
+      const r = el.getBoundingClientRect();
+      if (r.height > 0 && r.top >= hostBottom + HYDRATE_SYNC_BAND_PX) break;
+      const node = topLevelNodeOf(view, el);
+      if (!node) continue;
+      const size = cvSizeFor(hashNode(node));
+      if (size) syncItems.push({ el, w: size.w, h: size.h });
+    }
+  }
+  if (syncItems.length > 0) {
+    if (host && host.scrollTop > 0) {
+      applyPinBatchWithComp(view, host, syncItems, false);
+    } else {
+      withViewObserverPaused(view, () => {
+        for (const item of syncItems) writePinToEl(item.el, item.w, item.h);
+      });
+    }
+  }
+
+  // ② 剩余块空闲分片水合（先覆盖视口上方再覆盖下方，零 PM 派发）。
+  const band = findViewportBand(view, posOf);
+  const order = prewarmOrderAboveFirst(total, band.start, band.end);
+  let k = 0;
   const step = (): void => {
     try {
-      if (gen !== rebuildGen) return;
-      if (!view.dom.isConnected) return;
-      if (view.state.doc !== doc0) {
-        rebuildGen++; // 文档被编辑：让位（增量映射足够，下次停顿重来）
+      if (gen !== hydrateGen) return;
+      if (!view.dom.isConnected || view.state.doc !== doc0) return;
+      const h = findWarmHost();
+      if (
+        (h && h.dataset.smoothJump !== undefined) ||
+        isCvRestoreCoverActive() ||
+        prewarmShouldYield(lastUserScrollAt, performance.now())
+      ) {
+        scheduleIdle(step);
         return;
       }
+      const batch: PinItem[] = [];
       const t0 = performance.now();
-      let lastMs = 0;
-      while (i < total) {
-        const from = posOf[i];
-        const toK = Math.min(total, i + chunk);
-        const to = posOf[toK - 1] + doc0.child(toK - 1).nodeSize;
-        view.dispatch(
-          view.state.tr.setMeta(cvIntrinsicKey, { type: "rebuild-slice", from, to })
-        );
-        lastMs = performance.now() - t0;
-        i = toK;
-        if (lastMs > 8 && i < total) break;
-      }
-      if (lastMs > 8) chunk = Math.max(25, Math.ceil(chunk / 2));
-      if (i < total) {
-        scheduleRebuildIdle(step);
-      } else {
-        try {
-          view.dispatch(view.state.tr.setMeta(cvIntrinsicKey, { type: "rebuild-end" }));
-        } catch {
-          /* never throw */
+      while (k < order.length) {
+        const idx = order[k++];
+        const node = doc0.child(idx);
+        const size = cvSizeFor(hashNode(node));
+        if (!size) continue;
+        const el = view.nodeDOM(posOf[idx]) as HTMLElement | null;
+        if (!el || el.nodeType !== 1) continue;
+        // 已有内联 pin 的普通块跳过。未挂载的公式块例外（R20）：恢复覆盖链可能已用
+        // 克隆尺给它量了「占位 pre 自然高」并先行落 pin，而高度表里的条目只可能来自
+        // 挂载态（占位态不入表）——必须以表为准重写，否则公式块按占位高预留，挂载
+        // 时再长出几十到上百 px。同值时 writePinToEl 不落笔，不计派发。
+        if (el.style.getPropertyValue("contain-intrinsic-size") && !isUnmountedCodePlaceholder(el)) continue;
+        batch.push({ el, w: size.w, h: size.h });
+        if (batch.length >= 256 || performance.now() - t0 >= HYDRATE_IDLE_BUDGET_MS) {
+          break;
         }
       }
+      if (batch.length > 0) {
+        if (h && h.scrollTop > 0) {
+          applyPinBatchWithComp(view, h, batch, false);
+        } else {
+          withViewObserverPaused(view, () => {
+            for (const item of batch) writePinToEl(item.el, item.w, item.h);
+          });
+        }
+      }
+      if (k < order.length) scheduleIdle(step);
     } catch {
-      /* 分片失败：已完成的片保持有效，剩余由下次停顿/学习重建补齐 */
+      /* 尽力而为 */
     }
   };
-  scheduleRebuildIdle(step);
+  if (total > syncItems.length) scheduleIdle(step);
 }
 
-const scheduleRebuildIdle = (fn: () => void): void => {
-  try {
-    if (typeof requestIdleCallback === "function") {
-      requestIdleCallback(fn, { timeout: 300 });
-      return;
-    }
-  } catch {
-    /* 环境异常退回定时器 */
-  }
-  window.setTimeout(fn, 16);
-};
-
-/** 量取视口带内已渲染块的真实高度（二分定位 + 线性扫 O(log n + k)）。
- *  返回 true 表示学到了新高度。DOM 子元素与 doc 顶层块不能按索引对齐
- *  （Crepe 会在 .ProseMirror 顶层插 widget / nodeview 包裹，实测首子元素
- *  是 DIV.ProseMirror-widget —— 索引错位会把图片块量成邻居段落的 56px，
- *  v4.0.1 预热首版即栽在此），一律经 view.nodeDOM(pos) 精确取块本体。 */
-function topLevelNodeOf(view: EditorView, el: Element): PMNode | null {
-  try {
-    const pos = view.posAtDOM(el, 0);
-    const $p = view.state.doc.resolve(pos);
-    if ($p.depth < 1) return null;
-    const nodePos = $p.before(1);
-    if (view.nodeDOM(nodePos) !== el) return null; // widget / 内层元素：非顶层块本体
-    return $p.node(1);
-  } catch {
-    return null;
-  }
-}
-
-function learnVisibleSizes(view: EditorView): boolean {
-  // R5 Fix-D：字体未就绪不学（紧凑度量会污染高度表，预热侧同款防御）。
-  if (!cvFontsReady) return false;
-  const dom = view.dom as HTMLElement;
-  const kids = dom.children;
-  const n = kids.length;
-  if (n === 0) return false;
-  const vh = window.innerHeight;
-  let lo = 0;
-  let hi = n - 1;
-  let i0 = -1;
-  while (lo <= hi) {
-    const mid = (lo + hi) >> 1;
-    const r = kids[mid].getBoundingClientRect();
-    if (r.bottom > -LEARN_MARGIN) {
-      i0 = mid;
-      hi = mid - 1;
-    } else {
-      lo = mid + 1;
-    }
-  }
-  if (i0 < 0) return false;
-  let learned = false;
-  for (let i = i0; i < n; i++) {
-    const el = kids[i] as HTMLElement;
-    const r = el.getBoundingClientRect();
-    if (r.top > vh + LEARN_MARGIN) break;
-    if (r.width === 0) continue;
-    const node = topLevelNodeOf(view, el);
-    if (!node) continue;
-    learned =
-      noteCvSize(hashNode(node), r.width, el.offsetHeight) || learned;
-  }
-  return learned;
-}
-
-/** 大文档 c-v 高度记忆插件：decoration 承载 contain-intrinsic-size，随 PM
- *  渲染管线写入（绝不事后直写 PM DOM）。仅在 big 模式注册。
- *  工厂单独导出（createCvIntrinsicPlugin）供单测直接构造 EditorState。 */
-/** R5 Fix-A 判定：单 ReplaceStep 覆盖 >50% 文档的整批替换（tr.replace
- *  全文——replaceAllStampedDoc 家族）。O(1)：只看步数与首步区间。 */
-function isWholeDocReplace(tr: Transaction): boolean {
-  if (tr.steps.length !== 1) return false;
-  const s = tr.steps[0];
-  if (!(s instanceof ReplaceStep)) return false;
-  return s.from <= 2 && s.to >= tr.before.content.size / 2;
-}
-
-export function createCvIntrinsicPlugin(): Plugin<DecorationSet> {
-  return new Plugin<DecorationSet>({
-  key: cvIntrinsicKey,  state: {
-    init: (_, state) => buildDecos(state.doc),
-    apply(tr, decos, _oldState, newState) {
-      const meta = tr.getMeta(cvIntrinsicKey) as CvMeta | undefined;
-      if (meta) {
-        if (meta.type === "rebuild-slice") {
-          // R2 分片重建：只重算 [from,to) 块区间的装饰，其余实例原样保留
-          // （DecorationSet.update 的 filter+add——视图对账只看变更区间，
-          // 未触碰块的装饰对象恒等 ⇒ 零成本）。
-          return updateSlice(decos, newState.doc, meta.from, meta.to);
-        }
-        if (meta.type === "rebuild-end") {
-          editSinceRebuild = false;
-          return decos;
-        }
-        editSinceRebuild = false;
-        return buildDecos(newState.doc);
-      }
-      if (tr.docChanged) {
-        // R5 Fix-A（MD-1011 高度塌陷窗）：整批替换（tr.replace 全文——
-        // 程序化整篇写回/批注回退/AI 全文改写）会把旧装饰经 mapping 全部
-        // 丢弃，块高回落 3em 占位直到预热重放——切标签场景实测装饰缺失
-        // ≥12s（tabback blockWatch，r5-phase2-f-tabback）。高度表是内容寻
-        // 址的，同内容块立即按学得值重放，塌陷窗消失。判定条件收窄到「单
-        // ReplaceStep 覆盖 >50% 文档」，打字/粘贴等常规编辑仍走 O(变更)
-        // 增量映射（上方 500ms/键的实测代价不回归）。
-        if (isWholeDocReplace(tr)) {
-          editSinceRebuild = false;
-          return buildDecos(newState.doc);
-        }
-        // 大文档（1MB/1.16 万块）实测：整树重建 DecorationSet 会让
-        // prosemirror-view 对每个键事务做全树装饰对账（takeSpansForNode/
-        // forChild/valid 合计 ~500ms/键，占打字剖面 50%）。改为增量映射
-        // （O(变更)）：被编辑块的旧尺寸装饰保留到停顿后的延迟整体重建
-        // （view.update → scheduleRebuild）修正——旧值比 3em 缺省占位更
-        // 接近真值，且撤销/粘贴丢失的装饰也由该重建复活。
-        editSinceRebuild = true;
-        return decos.map(tr.mapping, tr.doc);
-      }
-      return decos;
+/** 大文档 c-v 高度记忆插件（R19：零 DecorationSet 负载，纯受控 DOM 直写）。
+ *  仅在 big/cv 模式注册。工厂单独导出供单测使用。 */
+export function createCvIntrinsicPlugin(): Plugin<null> {
+  return new Plugin<null>({
+    key: cvIntrinsicKey,
+    state: {
+      init: () => null,
+      apply: () => null,
     },
-  },
-  props: {
-    decorations(state) {
-      return cvIntrinsicKey.getState(state);
+    view(view: EditorView) {
+      armCvWarm(view);
+      hydrateKnownPins(view);
+      return {
+        update(v: EditorView, prev) {
+          if (v.state.doc !== prev.doc) {
+            // 整篇替换或大规模结构变动：重新水合已知高度表（零 PM dispatch）；
+            // 冷块高度由强制 content-visibility:visible 的克隆尺负责，避免在刚
+            // 载入/跳转尚未解除 c-v 跳过态时由 learnVisibleSizes 误学 3em 占位高。
+            const wholeReplace =
+              Math.abs(v.state.doc.childCount - prev.doc.childCount) > 50 ||
+              (prev.doc.childCount > 0 &&
+                v.state.doc.childCount > 0 &&
+                v.state.doc.firstChild !== prev.doc.firstChild &&
+                v.state.doc.lastChild !== prev.doc.lastChild);
+            if (wholeReplace) {
+              if (store.size > 0) hydrateKnownPins(v);
+              return;
+            }
+            scheduleLearn(
+              v,
+              Math.max(0, LEARN_MIN_INTERVAL - (performance.now() - lastLearnAt))
+            );
+          }
+        },
+        destroy() {
+          hydrateGen++;
+          disarmCvWarm();
+          if (learnTimer != null) window.clearTimeout(learnTimer);
+          learnTimer = null;
+        },
+      };
     },
-  },
-  view(view: EditorView) {
-    scheduleLearn(view, LEARN_MIN_INTERVAL);
-    armCvWarm(view); // R14 带内高度预取（滚动驱动 + idle 双侧）
-    return {
-      update(v: EditorView, prev) {
-        if (v.state.doc !== prev.doc) {
-          scheduleLearn(v, Math.max(0, LEARN_MIN_INTERVAL - (performance.now() - lastLearnAt)));
-          // 增量映射丢不掉的装饰（撤销/粘贴）在编辑停顿后补一次整树重建。
-          if (editSinceRebuild) scheduleRebuild(v, REBUILD_AFTER_EDIT_DEBOUNCE);
-        }
-      },
-      destroy() {
-        disarmCvWarm(); // R14
-        if (learnTimer != null) window.clearTimeout(learnTimer);
-        learnTimer = null;
-        if (rebuildTimer != null) window.clearTimeout(rebuildTimer);
-        rebuildTimer = null;
-        rebuildGen++; // 在飞的分片重建序列随之作废
-        editSinceRebuild = false;
-      },
-    };
-  },
-});
+  });
 }
 
 export const cvIntrinsicPlugin = $prose(() => createCvIntrinsicPlugin());
 
-
 /* -------------------------------------------------------------------------- */
-/* 加载后空闲预热：视口优先、先下后上、按时间预算分批（2026-08-23 P0 重构）      */
+/* 加载后空闲预热：视口优先、克隆尺量测、批内直写（R19 消除读写抖动）            */
 /* -------------------------------------------------------------------------- */
 
-/** 单步量测时间预算（ms）：预算内尽力多量，超出即断批让出主线程——消灭固
- *  定 100 块/批造成的 300~1200ms longtask（大文档事件 MD-1003 ×2 实锤）。 */
 export const PREWARM_MEASURE_BUDGET_MS = 8;
-/** 批大小自适应：起始 / 上限 / 下限（块）。 */
 export const PREWARM_START_CHUNK = 12;
 export const PREWARM_MAX_CHUNK = 100;
 export const PREWARM_MIN_CHUNK = 1;
-/** 视口带余量（屏）：当前视口向下先量 N 屏（视口上方由「由近到远」的第
- *  三阶段天然覆盖，不需要单独的带）。 */
 export const PREWARM_BAND_SCREENS = 2;
-/** 预热前等 webfont 的上限（ms）：fallback 度量 → 字体上屏 → 二次批量高度
- *  变化的来源。 */
 export const PREWARM_FONTS_WAIT_MAX_MS = 3000;
 
-/** 预热推进顺序（纯函数，可单测）：视口带 [bandStart, bandEnd) → 带末向下
- *  到文末（视口下方块变现不推移视口内容）→ 视口上方由近到远回到文首。
- *  三段拼接恰好覆盖 [0, total)，无重无漏；带越界自动夹取，空带退化为纯
- *  自顶向下（旧行为）。 */
+/** 预热推进顺序（纯函数）：视口带 → 带末向下到文末 → 视口上方由近及远到文首。 */
 export function prewarmOrder(
   total: number,
   bandStart: number,
@@ -540,19 +745,13 @@ export function prewarmOrder(
   const bs = Math.max(0, Math.min(total, bandStart));
   const be = Math.max(bs, Math.min(total, bandEnd));
   const order: number[] = [];
-  for (let i = bs; i < be; i++) order.push(i); // ① 视口带（恢复落点）
-  for (let i = be; i < total; i++) order.push(i); // ② 向下到文末
-  for (let i = bs - 1; i >= 0; i--) order.push(i); // ③ 向上到文首（由近到远）
+  for (let i = bs; i < be; i++) order.push(i);
+  for (let i = be; i < total; i++) order.push(i);
+  for (let i = bs - 1; i >= 0; i--) order.push(i);
   return order;
 }
 
-/** R16 fix-3：恢复落位场景的预热序——「上方优先」。先下后上（prewarmOrder
- *  ②③）的设计依据是「下方块变现不推移视口内容」（安全区先走），但它与
- *  「恢复落位后第一个动作就是向上滚」的用户动线正相反：上方带永远最后被
- *  学，首滚撞冷带裸变现（r16-firstup 主臂 A vs B：立即滚 Σ1366 vs 等
- *  预热 Σ590，冷带时序实锤；A 臂 prewarm.yield 40 次——整个滚动期预热
- *  停摆，上方带靠滚动中 sweep 追赶）。恢复落位语义=用户正读此处、上方是
- *  来路：视口带 → 上方由近及远 → 向下收尾。纯函数对称导出（测试引用）。 */
+/** R16 fix-3：恢复落位/深跳场景的预热序——「上方优先」。 */
 export function prewarmOrderAboveFirst(
   total: number,
   bandStart: number,
@@ -561,15 +760,13 @@ export function prewarmOrderAboveFirst(
   const bs = Math.max(0, Math.min(total, bandStart));
   const be = Math.max(bs, Math.min(total, bandEnd));
   const order: number[] = [];
-  for (let i = bs; i < be; i++) order.push(i); // ① 视口带（恢复落点）
-  for (let i = bs - 1; i >= 0; i--) order.push(i); // ② 向上到文首（由近到远）
-  for (let i = be; i < total; i++) order.push(i); // ③ 向下到文末
+  for (let i = bs; i < be; i++) order.push(i);
+  for (let i = bs - 1; i >= 0; i--) order.push(i);
+  for (let i = be; i < total; i++) order.push(i);
   return order;
 }
 
-/** 批大小自适应（纯函数；R15 预热改克隆尺后生产路径不再分批派发，本族
- *  导出仅测试引用）：量测耗时 < 预算一半 → 翻倍提效；超预算 → 减半让出；
- *  其余保持。夹取 [PREWARM_MIN_CHUNK, PREWARM_MAX_CHUNK]。 */
+/** 批大小自适应（纯函数，保留导出供单测）。 */
 export function nextChunkSize(
   cur: number,
   elapsedMs: number,
@@ -581,8 +778,6 @@ export function nextChunkSize(
   return Math.max(PREWARM_MIN_CHUNK, Math.min(PREWARM_MAX_CHUNK, n));
 }
 
-/** 等 webfont 上屏（带上限）：resolve 值为实际等待 ms。已加载/无字体接口
- *  的环境同步返回，不拖慢小文档路径。 */
 function waitForFonts(maxMs: number): Promise<number> {
   return new Promise((resolve) => {
     const t0 = performance.now();
@@ -606,7 +801,6 @@ function waitForFonts(maxMs: number): Promise<number> {
   });
 }
 
-/** children 元素 → doc 顶层块索引（posOf 二分）；widget/内层元素返回 -1。 */
 function topLevelIndexOf(
   view: EditorView,
   el: Element,
@@ -636,10 +830,6 @@ function topLevelIndexOf(
   }
 }
 
-/** 当前视口所在的顶层块索引带 [start, end)：children 按文档序 rect 单调，
- *  二分定位视口顶块，向后走 PREWARM_BAND_SCREENS 屏。经 posAtDOM 精确映
- *  射回 doc 索引（Crepe 顶层 widget 会打破 children 与块的一一对齐）。
- *  任何失败 → [0,0)（退化为纯自顶向下）。只读，不写 DOM。 */
 function findViewportBand(
   view: EditorView,
   posOf: number[]
@@ -668,7 +858,6 @@ function findViewportBand(
     while (last < n - 1 && kids[last].getBoundingClientRect().top <= vh + reach) {
       last++;
     }
-    // widget 错位防御：从边界向内最多跳 6 个元素找真正的顶层块
     const idxOfEl = (startIdx: number, dir: 1 | -1): number => {
       for (
         let c = startIdx, hops = 0;
@@ -691,10 +880,8 @@ function findViewportBand(
   }
 }
 
-/** 预热代际令牌：新一次预热（新文档/新实例）取代旧循环，旧循环静默退出。 */
 let prewarmGen = 0;
 
-/** 批间让出：空闲优先（不与输入/渲染抢主线程），200ms 超时兜底保推进。 */
 const scheduleIdle = (fn: () => void): void => {
   try {
     if (typeof requestIdleCallback === "function") {
@@ -707,22 +894,7 @@ const scheduleIdle = (fn: () => void): void => {
   window.setTimeout(fn, 16);
 };
 
-// ---- 预热让路（G6）：用户滚动进行中不交错派发批次 ---------------------------
-// 剖面证据（tmp-profile-scroll，1MB 副本 cv 档滚动 10s）：两臂的主导负载都是
-// 预热批次的 PM 装饰派发（DecorationSet forChild 8.9-9.2s + takeSpansForNode
-// 7.3-7.7s / 60s 窗）与连带布局——预热在重 fixture 上 >45s 跑不完，整个滚动
-// 期都在与用户交错。滚动源监听 wheel/touchmove/keydown（程序化 scrollTop
-// 写入不触发，prewarm-comp 不会自锁）。
-/** 用户滚动静止窗口（ms）：窗口内有 wheel/touch/键 → 预热批次让出。 */
 const PREWARM_USER_YIELD_MS = 500;
-
-/** R7 Fix-B v2：预热批哨兵差值补偿量计算（纯函数供单测）。视口顶块
- *  docTop 前后差值即本批给视口上方内容带来的净位移（任何来源——批内变现、
- *  量测断批块、装饰重建——只要推移了视口上方内容都反映在哨兵 docTop 上）。
- *  返回应补写的 scrollTop 增量；0 表示不补（亚像素死区 / 哨兵瞬移防护 /
- *  超限幅截断后恰为零）。瞬移防护取 3000px（scrollDebug pickSentinel 失效
- *  判定同款量级）：真实批位移可达数百 px（r7fixb 臂实测 +580px），半屏级
- *  阈值会拒补真实位移，只防「哨兵换块/瞬移」级异常。 */
 const PREWARM_SENTINEL_GUARD_PX = 3000;
 
 export function prewarmAnchorComp(
@@ -750,22 +922,10 @@ function hookUserScrollOnce(): void {
   window.addEventListener("keydown", mark, { capture: true, passive: true });
 }
 
-/** 预热让路判定（纯函数供单测）：用户滚动窗口内 → true（step 让出不派发）。 */
 export function prewarmShouldYield(lastUserScrollAt: number, now: number): boolean {
   return now - lastUserScrollAt >= 0 && now - lastUserScrollAt < PREWARM_USER_YIELD_MS;
 }
 
-/**
- * 分块预热整篇文档的块高度（P0 重构：视口优先、先下后上、按时间预算）。
- *
- * 推进顺序：① 视口块起 +2 屏带（恢复落点/当前阅读区先量，冷启动首跳目
- * 的地立即可信）；② 带末向下推进到文末——视口下方块变现不推移视口内容；
- * ③ 视口上方由近到远收尾。R15 起量测全部走克隆量测尺（零 PM 派发、零强
- * 制 visible、零滚动容器写入——上方位移唯一来源 pin 落地由 warmDecoTick
- * 段级同步补偿兜底）；单步量测超 8ms 断批让出。开量前等 webfont（上限
- * 3s）。文档被编辑 → 中止（视口学习自然覆盖）；实例销毁 → 中止；新预热
- * 启动（含大跳转重排序）→ 旧循环让位。
- */
 export function startCvPrewarm(
   view: EditorView,
   resequence = false,
@@ -774,11 +934,10 @@ export function startCvPrewarm(
   try {
     const gen = ++prewarmGen;
     const dom = view.dom as HTMLElement;
-    if (!dom.isConnected || dom.offsetParent === null) return; // sv 隐藏态不量
+    if (!dom.isConnected || dom.offsetParent === null) return;
     const doc0 = view.state.doc;
     const total = doc0.childCount;
     if (total === 0) return;
-    // 顶层块的 doc 位置表（预热期间文档不变才有数；变了即中止）
     const posOf: number[] = new Array(total);
     {
       let pos = 0;
@@ -787,9 +946,6 @@ export function startCvPrewarm(
         pos += doc0.child(i).nodeSize;
       }
     }
-    // 覆盖率快路径：会话内已量过（重复打开同一文档）→ 不再预热。重排序
-    // 来源（R15 审查 P2）跳过——未学的 5% 可能恰集中在新视口带，正是重排
-    // 要优先覆盖的目标（unlearnedOrder 会自然跳过已学块，全已知时瞬时完成）。
     if (!resequence) {
       let known = 0;
       for (let i = 0; i < total; i++) {
@@ -799,12 +955,10 @@ export function startCvPrewarm(
     }
     void runPrewarm(view, gen, dom, doc0, total, posOf, aboveFirst);
   } catch {
-    /* 预热是尽力而为：失败静默，视口学习兜底 */
+    /* 预热尽力而为 */
   }
 }
 
-/** R5 Fix-C 纯逻辑：从全量预热序中滤掉高度表已命中的块，并按原段语义重算
- *  三段分界（band 内 / 带下 / 带上）。滤后仍保持 prewarmOrder 的段序。 */
 export function unlearnedOrder(
   doc0: PMNode,
   orderAll: number[],
@@ -824,6 +978,9 @@ export function unlearnedOrder(
   return { order, seg1, seg2 };
 }
 
+/** 预热对高密度公式块（如 31 公式大表）的原地重试上限。 */
+const PREWARM_MATH_RETRY_MAX = 6;
+
 async function runPrewarm(
   view: EditorView,
   gen: number,
@@ -834,8 +991,6 @@ async function runPrewarm(
   aboveFirst = false
 ): Promise<void> {
   hookUserScrollOnce();
-  // P0-3：等 webfont 上屏再量——fallback 度量会让高度表整批错误，字体上屏
-  // 后再测是「二次批量高度变化」的直接来源。
   const fontWaitMs = await waitForFonts(PREWARM_FONTS_WAIT_MAX_MS);
   if (gen !== prewarmGen) return;
   if (!dom.isConnected) return;
@@ -850,27 +1005,13 @@ async function runPrewarm(
   const orderAll = aboveFirst
     ? prewarmOrderAboveFirst(total, band.start, band.end)
     : prewarmOrder(total, band.start, band.end);
-  // R5 Fix-C：只学冷块——高度表命中的块跳过（切标签回已知文档时预热瞬时
-  // 完成，不重测过渡瞬态）。宽度漂移（窗口 resize）的陈旧值由视口学习持
-  // 续修正；内容编辑改变 hash 自然落回冷块。
   const { order } = unlearnedOrder(doc0, orderAll, band.start, band.end);
 
-  // R15 根修：预热不再走「rebuild 派发强制 content-visibility:visible →
-  // 原位量高 → 哨兵补偿」——那条链的三宗罪（r15 归因探针
-  // perf/results/r15-attrib-*.json 实锤）：
-  //  1. 每批把数十块冷块一次性变现，上方批位移达数百 px（-320/-415/-800
-  //     跳变帧与 prewarm.comp 同帧出现 = 补偿值不足/哨兵换块），滚动一停
-  //     （G6 500ms 窗）批次恢复即成串可见大跳；
-  //  2. 变现高度是「公式占位态」高度——与后续 lazyInlineMath 渲染后的
-  //     真身高差一行（±24px 成族），预热反而把错的值钉进表；
-  //  3. 1MB 档每批 ~160ms 主线程长任务（r14-attrib 轮），整个滚动期与用户
-  //     交错。克隆量测尺（R14）同度量 ~0.1ms/块、零派发零布局扰动——预热
-  //     全面迁移到尺上：只填表 + 经 warmDecoQueue（分段派发 + 同步补偿）
-  //     落装饰，上方位移的唯一来源（pin 落地）由 warmDecoTick 兜底。
-  let k = 0; // order 游标（不可量测的块也越过，防卡死）
+  let k = 0;
+  let retries = 0;
   const t0 = performance.now();
   let learned = 0;
-  let deferredMath = 0; // 未入表块数（量测失败/公式预算外），见下方注释
+  let deferredMath = 0;
   let lastEmitAt = 0;
 
   const step = (): void => {
@@ -884,9 +1025,13 @@ async function runPrewarm(
         scrollEmit("prewarm.abort", "预热中止：文档被编辑");
         return;
       }
-      // G6 让路：用户滚动进行中不量（克隆量测虽轻，仍让出主线程——
-      // 滚动期的量测由 R14 sweep 带内预取按需接管）。
-      if (prewarmShouldYield(lastUserScrollAt, performance.now())) {
+      const host = findWarmHost();
+      // G6 + R19：用户滚动、恢复梯子或恢复覆盖窗进行中均让路，绝不抢帧。
+      if (
+        prewarmShouldYield(lastUserScrollAt, performance.now()) ||
+        isCvRestoreCoverActive() ||
+        (host && host.dataset.smoothJump !== undefined)
+      ) {
         scrollCount("prewarm.yield");
         scheduleIdle(step);
         return;
@@ -895,29 +1040,55 @@ async function runPrewarm(
         const ms = Math.round(performance.now() - t0);
         scrollEmit(
           "prewarm.done",
-          `预热完成（克隆尺）：新学 ${learned} 块 / 未入表 ${deferredMath} 块 / 覆盖目标 ${order.length}/${total}，${ms}ms`,
+          `预热完成（克隆尺直写）：新学 ${learned} 块 / 未入表 ${deferredMath} 块 / 覆盖目标 ${order.length}/${total}，${ms}ms`,
           { data: { learned, deferredMath, blocks: order.length, total, ms } }
         );
         scrollCount("prewarm.done");
         return;
       }
+      // R19：每批只在批首读一次 dom.clientWidth，彻底消除循环内
+      // el.getBoundingClientRect().width 与 ruler.replaceChildren 交替的读写抖动。
+      const pmW = dom.clientWidth;
+      if (!(pmW > 0)) {
+        scheduleIdle(step);
+        return;
+      }
+      const batch: PinItem[] = [];
       const tM0 = performance.now();
       while (k < order.length) {
         const idx = order[k];
         const node = doc0.child(idx);
+        const existing = cvSizeFor(hashNode(node));
         const el = view.nodeDOM(posOf[idx]) as HTMLElement | null;
-        k++;
-        if (!el || el.nodeType !== 1) continue;
-        const w = el.getBoundingClientRect().width;
-        if (w === 0) continue;
-        // warmMeasureByClone 返回 false 的来源（R15 v2）：尺宿主缺失 / 克隆
-        // w=0 / 公式冷算预算外且无盒无缓存（FINALIZE_COLD_MAX）/ noteCvSize
-        // 无变化。前三者留候选位待重试（缓存/盒表填充后收敛），不入表。
-        if (warmMeasureByClone(el, node, w)) {
-          learned++;
-          warmScheduleDeco(posOf[idx], posOf[idx] + node.nodeSize);
+        if (!el || el.nodeType !== 1) {
+          k++;
+          retries = 0;
+          continue;
+        }
+        if (existing) {
+          if (!el.style.getPropertyValue("contain-intrinsic-size")) {
+            batch.push({ el, w: existing.w, h: existing.h });
+          }
+          k++;
+          retries = 0;
         } else {
-          deferredMath++;
+          const measured = warmMeasureByCloneSize(el, node, pmW, FINALIZE_COLD_MAX_IDLE);
+          if (measured === "budget") {
+            // 公式密集块（如 31 公式大表）：前批已填缓存，下拍继续补齐而不永久跳过。
+            if (++retries < PREWARM_MATH_RETRY_MAX) break;
+            deferredMath++;
+            k++;
+            retries = 0;
+          } else {
+            if (measured) {
+              learned++;
+              batch.push({ el, w: measured.w, h: measured.h });
+            } else {
+              deferredMath++;
+            }
+            k++;
+            retries = 0;
+          }
         }
         if (
           performance.now() - tM0 > PREWARM_MEASURE_BUDGET_MS &&
@@ -926,86 +1097,51 @@ async function runPrewarm(
           break;
         }
       }
+      // 本批直写 DOM + 单次哨兵补偿（~0.05ms，零 PM dispatch）。
+      if (batch.length > 0 && host) {
+        applyPinBatchWithComp(view, host, batch, false);
+      }
       scrollCount("prewarm.chunk");
       const now = performance.now();
       if (now - lastEmitAt >= 800) {
         lastEmitAt = now;
         scrollEmit(
           "prewarm.chunk",
-          `预热推进（克隆尺）${k}/${order.length} 块（新学 ${learned}），${Math.round(now - t0)}ms`,
+          `预热推进（克隆尺直写）${k}/${order.length} 块（新学 ${learned}），${Math.round(now - t0)}ms`,
           { data: { cursor: k, blocks: order.length, learned, ms: Math.round(now - t0) } }
         );
       }
       scheduleIdle(step);
     } catch {
-      /* 单步失败：预热是尽力而为，视口学习/带内 sweep 兜底 */
+      /* 单步失败：预热尽力而为 */
     }
   };
   scheduleIdle(step);
 }
 
 /* -------------------------------------------------------------------------- */
-/* R14：上滚带高度预取（大文档「初次向上滚动页面抖动、下滑不会」根修）           */
+/* R14/R19：上滚带高度预取（同帧直写 + 滞回 + 跳过态公式预绘）                  */
 /* -------------------------------------------------------------------------- */
-// 根因（r14 基线探针 perf/results/r14-upjitter-1794566041583.json，1MB 档
-// 跳 90% 慢滚上 4800px vs 跳 30% 慢滚下 4800px）：
-//   * up 臂 31 个跳位帧（残差 -120px = 整个滚轮步长被吃掉）、下方变现 0；
-//     down 臂 5 帧（噪声级）。不对称 = 上滚结构性。
-//   * aboveDeltas 实锤：视口顶上方 900~1250px（浏览器渲染窗）冷块变现，
-//     dh -24~-34（段落收缩）/ +169/+321（大块生长），同帧成批 → 视口内容
-//     整体平移；滚动进行中 anchor-comp 不参与（运动帧不补偿），全部以可见
-//     抖动落地，静止后两帧确认补偿（23 次）= 位移帧与补偿帧错开的抽搐。
-//   * 二次上滚更差（55 帧）：未学块 remembered size 驱逐↔恢复往返（±23.6
-//     成对，cvMemory 头注 H1/H2 机制）+ 行内公式首渲。
-//   * 冷因：高度表从不在滚动路径上及时覆盖上方——prewarm 先下后上（上方
-//     phase③ 最后）且滚动中让路（G6）；视口学习只挂文档变化不挂滚动；
-//     装饰缺位时占位回落 CSS 的 3em。
-//
-// 根修（对齐 blockPreMount R13「带内预取永远早于到达」纪律，行内/块级公式
-// 侧同款哲学搬到 c-v 通用块）：
-//   * 滚动驱动 sweep + idle 双侧轮询：视口方向前方预测带
-//     （WARM_BAND_PX + 最近步进余量，> 实测渲染窗 1250px）内的未学块在
-//     到达前量高学表；装饰（intrinsic 占位 = 真实高度）经目标切片派发
-//     落地 → 浏览器渲染窗变现 delta≈0。
-//   * 量测走**克隆量测尺**（cv-warm-ruler）：候选块 cloneNode 进
-//     .mditor-milkdown 下的隐形容器（带 ProseMirror 类命中同排版上下文——
-//     同字体/同宽/同后代选择器；global.css 强制其内克隆 c-v:visible）量
-//     offsetHeight。编辑器文档树零改动、零派发、零布局扰动——dispatch 路线
-//     （measure-slice 强制 visible）实测 1MB 档每批 ~160ms（装饰对账 +
-//     强制重排，61 批 9.7s，r14-attrib 轮），滚动帧内不可行；克隆尺每块
-//     ~0.1-1ms（只排版克隆子树）。
-//   * 纪律：帧预算 6ms（首块必量）+ 单帧块数上限；字体未就绪不量（P0-3
-//     fallback 度量防污染）；sv 模式/恢复梯子在飞让位；绝不在输入回调里
-//     同步量测（sweep 在 rAF 里）；尺是 app 自有 DOM（PM 只辖
-//     .ProseMirror 子树），不写 PM 管辖 DOM。
-// 移除路径：删除本段 + 插件 view() 里 armCvWarm/disarmCvWarm 两行 +
-// global.css 的 .cv-warm-ruler 段。
 
 interface CvWarmStats {
-  /** 滚动驱动 sweep 帧数与 scroll 事件驱动次数。 */
   sweeps: number;
   scrollMarks: number;
-  /** idle 轮询帧数与 idle 路径量到的块数。 */
   idleSweeps: number;
   idleMeasured: number;
-  /** 滚动路径量到的块数与克隆量测耗时（ms：累计/最坏/最近 64 块）。 */
   measured: number;
   cloneMsTotal: number;
   cloneMsMax: number;
   lastCloneMs: number[];
-  /** 学得块高的装饰落地派发次数（rebuild-slice 目标切片，防抖合并）。 */
   decoDispatched: number;
-  /** cvdeco-comp 补偿写入次数与累计量（绝对值 px）。 */
   compCount: number;
   compPx: number;
-  /** 帧预算/块数上限截断（带内仍有候选 → 续帧）。 */
   capped: number;
-  /** 让位跳过（smoothJump 在飞/字体未就绪/rich 隐藏）。 */
   skipped: number;
-  /** R16 fix-4 观测：恢复落位带内快覆盖（restore 档扫描）帧数。 */
   restoreSweeps: number;
-  /** R17 fix-6 观测：覆盖窗内的装饰立即 flush 次数（量测→派发同帧接力）。 */
   restoreCoverFlushes: number;
+  decoCompSkipNoAnchor: number;
+  decoCompSkipStale: number;
+  decoCompSkipSj: number;
 }
 
 const warmStats: CvWarmStats = {
@@ -1024,46 +1160,43 @@ const warmStats: CvWarmStats = {
   skipped: 0,
   restoreSweeps: 0,
   restoreCoverFlushes: 0,
+  decoCompSkipNoAnchor: 0,
+  decoCompSkipStale: 0,
+  decoCompSkipSj: 0,
 };
 
-/** 预测带宽：必须大于浏览器渲染窗（r14 实测 1MB 档 aboveDeltas dist 上限
- *  1254px），保证预取先于浏览器变现到达；步进余量另计（快滚扩带）。
- *  R17 fix-14 负结果（已回滚）：1600→2200 的 A 轮（f14A1 Σ1785）无改善且
- *  P 族放大——带宽只扩大候选集，滚动路径的装饰落地节拍（150ms 防抖 + 24
- *  块/拍）没变，先量到也先不了 pin；扩带的额外克隆/派发反而挤压帧预算。
- *  渲染窗实为 ~2200px 级（f13A2 变现位置 dist 1941~2209）的对策应改滚动
- *  路径装饰延迟（下一轮输入），不是单边扩带。 */
-const WARM_BAND_PX = 1600;
-/** R16 fix-4：恢复落位带内快覆盖的专用带宽——滚动预测带（WARM_BAND_PX）
- *  只需盖过渲染窗（~1250px），落位场景覆盖到变现带观察口径的 ~2800px
- *  （r16-prealize 实锤：已装饰块变现全程零跳变，跳变全部来自未装饰块
- *  ——覆盖是唯一根治路径；落位无滚动竞争，宽带有预算余量）。 */
-const WARM_RESTORE_BAND_PX = 2800;
-/** R17 fix-6：恢复覆盖窗（express lane）预算族。r17baseA2 precheck 实锤：
- *  落位收尾后首滚前上方带装饰覆盖仅 15/35（r16G-A3 轮 6/17）——R16 fix-4
- *  的 rAF 覆盖链被两处节拍拖死：warmFrame 沿用滚动帧预算（6ms/12 块）+
- *  装饰派发走 150ms 防抖/8ms 拍，反应窗（~300ms）内带内覆盖完不成，未装
- *  饰块以 3em 占位裸变现（r16 终轮 recurring 跳变值 64/81.5/180.3/228.5
- *  均为 real−48 指纹）。覆盖窗内量测/派发改用恢复档预算；用户一旦真实
- *  滚动（yield）立即退回普通节拍，长帧只出现在交互前，不可见。 */
+interface PinItem {
+  el: HTMLElement;
+  w: number;
+  h: number;
+}
+
+/** R19 预测带宽（px）：移除 200ms DecorationSet 阻塞后，安全拓宽到 2600px，
+ *  稳定越过 WebView2 154 实测 ~2200px 渲染窗前沿。 */
+const WARM_BAND_PX = 2600;
+/** R19 上滚滞回外扩量（px）：仅当 WARM_BAND_PX 内出现未加 pin 块时才触发一次
+ *  批量预取并一口气推进至 +1200px，使后续 ~10 格滚轮零 DOM 写、零 scrollTop
+ *  写入（不打断合成线程平滑滚轮动画）。 */
+const WARM_HYSTERESIS_PX = 1200;
+/** 恢复落位/深跳快覆盖专用带宽（px）：首滚前 3200px 整带覆满。 */
+const WARM_RESTORE_BAND_PX = 3200;
+/** 恢复覆盖窗预算族（零 PM dispatch 后单帧 14ms 可稳量 30-96 块，1-3 帧覆满）。 */
 const WARM_RESTORE_FRAME_BUDGET_MS = 14;
 const WARM_RESTORE_MAX_BLOCKS = 96;
-const WARM_RESTORE_DECO_BUDGET_MS = 14;
 const WARM_RESTORE_COVER_MS = 1200;
-/** 覆盖窗截止时间戳（performance.now() 时钟；0 = 不在窗内）。 */
 let restoreCoverUntil = 0;
-/** 单帧量测预算（ms，首块必量）与单帧量测块数硬上限。
- *  R15：idle 路径上限单列（64）——R14 统一 12 块/拍在克隆 ~0.1ms/块的现
- *  实下预算大量闲置，3s 静置只盖了带内 1/3（r15-run2 预检 12/37 实锤）；
- *  滚动路径维持 12（帧预算优先）。 */
+
+/** 滚动/idle 帧量测预算与单帧块数上限。 */
 const WARM_FRAME_BUDGET_MS = 6;
-const WARM_MAX_BLOCKS = 12;
+const WARM_MAX_BLOCKS = 24;
 const WARM_IDLE_MAX_BLOCKS = 64;
-/** idle 轮询间隔：有活干 300ms 连续清，带清零后指数退避到此上限。 */
 const WARM_IDLE_MIN_MS = 300;
 const WARM_IDLE_MAX_MS = 2500;
 
-/** 活跃实例（插件 view() 武装 / destroy 解除；仅 cv 档注册本插件）。 */
+/** 每块冷算公式封顶：滚动帧保守（8），恢复/空闲帧放宽（24），同时受帧时钟守卫。 */
+const FINALIZE_COLD_MAX_SCROLL = 8;
+const FINALIZE_COLD_MAX_IDLE = 24;
+
 let warmView: EditorView | null = null;
 let warmHooked = false;
 let warmRaf: number | null = null;
@@ -1071,26 +1204,29 @@ let warmIdleTimer: number | null = null;
 let warmIdleRaf: number | null = null;
 let warmIdleDelayMs = WARM_IDLE_MIN_MS;
 let warmDir: 0 | 1 | -1 = 0;
-/** 最近 5 次输入步进的最大值（对齐 blockPreMount stepMargin 语义）。 */
 const warmSteps: number[] = [];
 let warmStepMargin = 0;
 let warmTouchY: number | null = null;
-/** 宿主 scrollTop 差分基线（scroll 事件推方向；null = 首事件只建基线）。 */
 let warmLastScrollTop: number | null = null;
-/** 最近已吞掉的自写补偿登记序号（seq 去重，R15 P0-1）。 */
 let warmLastSelfWriteSeq = -1;
-/** 量测尺（懒建；arm/disarm 生命周期外常驻也无碍——host 重建即失效，
- *  disarm 顺手拆除）。 */
 let warmRuler: HTMLDivElement | null = null;
-/** 真实 .ProseMirror 元素引用缓存（尺宽来源；断连重查）。 */
+let warmRulerWidthStr = "";
 let warmPmEl: HTMLElement | null = null;
+/** R19：记录已经执行过跳过态公式预绘的顶层块，O(1) 避免重复 querySelectorAll。 */
+let prePaintedBlocks = new WeakSet<Element>();
+/** 待落 DOM 的 pin 缓冲（主要承接 smoothJump 飞行期预量测块与无哨兵重试块）。 */
+const warmPendingPins = new Map<HTMLElement, CvSize>();
+let warmRetryTimer: number | null = null;
+
+/** 恢复覆盖窗活跃判定（供 mathCachePrewarm / inlineBoxPrewarm / runPrewarm 协同让路）。 */
+export function isCvRestoreCoverActive(): boolean {
+  return restoreCoverRaf != null || performance.now() < restoreCoverUntil;
+}
 
 function findWarmHost(): HTMLElement | null {
   return document.querySelector<HTMLElement>(".mditor-editor-host");
 }
 
-/** rich 编辑面可见门（sv 模式实例常驻但 hidden——隐藏子树 gBCR 全 0，
- *  量测会污染高度表；与 blockPreMount richVisible 同款）。 */
 function warmRichVisible(host: HTMLElement): boolean {
   const m = host.querySelector<HTMLElement>(":scope > .mditor-milkdown");
   return !!m && !m.hidden;
@@ -1103,7 +1239,6 @@ function warmNoteStep(px: number): void {
   warmStepMargin = Math.min(2400, Math.max(...warmSteps));
 }
 
-/** 视口顶第一个 bottom > hostTop 的孩子索引（二分；孩子按文档序 rect 单调）。 */
 function warmAnchorIdx(kids: HTMLCollection, hostTop: number): number {
   let lo = 0;
   let hi = kids.length - 1;
@@ -1120,22 +1255,6 @@ function warmAnchorIdx(kids: HTMLCollection, hostTop: number): number {
   return found;
 }
 
-/** 量测尺：隐形容器，带 ProseMirror 类命中同排版（后代选择器全部形如
- *  .mditor-milkdown .ProseMirror p —— 尺内克隆拿到与原位一致的字体/行
- *  高/边距/表格样式；宽度由调用方按候选块实宽设置，换行一致）。强制
- *  c-v:visible 的覆盖在 global.css 的 .cv-warm-ruler 段。
- *
- *  R16 fix-1c：尺挂进真身 .milkdown（Crepe root）内——真身结构
- *  `.mditor-milkdown > .milkdown > .ProseMirror.editor > … > p`，crepe 的
- *  全部编辑器样式挂 `.milkdown .ProseMirror p`（行高 1.5！）、
- *  `.milkdown .milkdown-table-block th/td`（padding/border）等**双祖先链**
- *  上。fix-1b 的「尺自带 .milkdown 类」救了表格链（`.milkdown .milkdown-
- *  table-block xxx` 单祖先）却救不了 `.milkdown .ProseMirror p`（同一元素
- *  不能当自己的祖先）——克隆 p 行高 28（继承）vs 真身 24（直写 1.5），
- *  表格克隆每行矮 4px（r16-tableclone lhChain 实锤 61/57 行高）。挂进
- *  真身 .milkdown 内使全部双祖先链原生命中，克隆与真身完全同源。Crepe
- *  不 reconcile 自建容器，append 尺安全；找不到 .milkdown 时回退旧挂载
- *  点并退回 fix-1b 的双类形态（保真降级，仍优于裸挂）。 */
 function ensureWarmRuler(): HTMLDivElement | null {
   if (warmRuler && warmRuler.isConnected) return warmRuler;
   const crepe =
@@ -1147,29 +1266,26 @@ function ensureWarmRuler(): HTMLDivElement | null {
   ruler.className = degraded ? "milkdown ProseMirror cv-warm-ruler" : "ProseMirror cv-warm-ruler";
   crepe.appendChild(ruler);
   warmRuler = ruler;
+  warmRulerWidthStr = "";
   return ruler;
 }
 
-/** 克隆内未渲染行内公式的终态化（R15：pin 必须等于变现时刻高度）。
- *  r15 归因探针实锤：克隆量的是「占位态」高（源码文本折行），而变现时公
- *  式往往已渲染（静止补渲染/视口内小额渲染先发生）——一行之差（±24px
- *  成族，dh=-24/-23.6 decoP=true @dist≈1200）平移视口 = 滚动中主跳变源。
- *  终态化路径（v2，r15-fix1 教训：v1 只认缓存命中把冷区 pin 全拒了——
- *  measured 5 块/deco 覆盖 0/36，失去保护的块整片裸变现反而更糟）：
- *   * renderToStringCached（含冷算，顺带填 katexCache）→ 克隆内写真身
- *     HTML（同 applyRenderedHtml 的 DOM 形态，ready 类命中真身排版）；
- *   * KaTeX 渲染异常 → 会话盒锁盒复刻（同 paintPlaceholder）；再无盒 →
- *     占位即真态（lazyInlineMath render 失败同样退占位——按占位量是
- *     正确高度），**不再拒绝量测**。
- *  上滚带渲染已放开（lazyInlineMath R15：激活带 1800px > 渲染窗 1250px，
- *  公式在变现前渲染完），变现即终高 = pin。 */
-/** 每块冷算条数封顶（R15 审查 P1-2）：renderToStringCached 未命中即冷算
- *  （0.1~2ms/条），公式密集块在滚动 rAF 帧内无上限冷算会冻结数十 ms。超出
- *  预算的公式只认缓存/盒表；两者皆无则整块「此刻测不准」（返回 false 留
- *  候选位，缓存填充后重试）。 */
-const FINALIZE_COLD_MAX = 6;
+function resolveRulerWidth(fallbackPx: number): number {
+  try {
+    if (!warmPmEl || !warmPmEl.isConnected) {
+      warmPmEl = document.querySelector<HTMLElement>(
+        ".mditor-milkdown .ProseMirror:not(.cv-warm-ruler)"
+      );
+    }
+    if (warmPmEl && warmPmEl.clientWidth > 0) return warmPmEl.clientWidth;
+  } catch {
+    /* 回退候选宽 */
+  }
+  return fallbackPx;
+}
 
-function finalizeCloneMath(clone: Element): boolean {
+/** 克隆内未渲染行内公式终态化（R15 + R18 fix-1 锁盒清理 + R19 可调预算）。 */
+function finalizeCloneMath(clone: Element, coldMax = FINALIZE_COLD_MAX_SCROLL): boolean {
   try {
     const pending = clone.querySelectorAll<HTMLElement>(
       ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
@@ -1179,16 +1295,22 @@ function finalizeCloneMath(clone: Element): boolean {
       const src = span.dataset.value ?? span.textContent ?? "";
       let html: string | undefined;
       try {
-        html = peekCached(src, false); // 命中不计冷算预算
-        if (html === undefined && colds < FINALIZE_COLD_MAX) {
+        html = peekCached(src, false);
+        if (html === undefined && colds < coldMax) {
           html = renderToStringCached(src, false);
           colds++;
         }
       } catch {
-        html = undefined; // KaTeX 失败：与 lazyInlineMath render 失败同语义（占位即真态）
+        html = undefined;
       }
       if (html !== undefined) {
         span.textContent = "";
+        span.style.width = "";
+        span.style.height = "";
+        span.style.minHeight = "";
+        span.style.maxWidth = "";
+        span.style.overflow = "";
+        span.style.verticalAlign = "";
         span.innerHTML = html;
         span.classList.add("mditor-math-inline-ready");
         continue;
@@ -1196,6 +1318,7 @@ function finalizeCloneMath(clone: Element): boolean {
       const box = inlineBoxFor(src);
       if (box && box.w > 0 && box.h > 0) {
         const s = span.style;
+        s.minHeight = "";
         s.width = `${box.w}px`;
         s.height = `${box.h}px`;
         s.maxWidth = "none";
@@ -1203,27 +1326,15 @@ function finalizeCloneMath(clone: Element): boolean {
         s.verticalAlign = "bottom";
         continue;
       }
-      if (colds >= FINALIZE_COLD_MAX) return false; // 预算外且无盒无缓存：测不准
+      if (colds >= coldMax) return false;
     }
     return true;
   } catch {
-    return true; // 终态化失败按原样量（不比既有行为差）
+    return true;
   }
 }
 
-/** R16 fix-1：克隆净化——删除克隆内的编辑器 UI 挂件。真身中这些挂件（表格
- *  col/row 拖拽手柄、拖拽预览壳 drag-preview、code-block 复制按钮、Crepe 块
- *  手柄）的定位/隐藏样式挂在 `.milkdown .milkdown-*` 后代链上（crepe
- *  table.css：left/top:-999px、`[data-show='false']{display:none}`），克隆进
- *  .cv-warm-ruler 后祖先链 `.milkdown` 断裂 → 样式不命中 → 挂件变流内元素
- *  参与布局 → 表格块克隆高 ~2 倍系统性偏高（r16-tableclone 实锤：real
- *  271/克隆 544、2102/2718、308/557；drag-preview 漏网时 295/337）→ pin
- *  高估 → 变现后收缩 -116~-560px 无补偿跳变（r16-firstup 主臂 A 的 DIV/OL
- *  族主源）。真身中它们 absolute/出屏/隐藏不参与布局，量测必须剔除。
- *  挂件集合是封闭的组件 DOM（`[data-show="false"]` 覆盖 cell-handle/
- *  drag-preview/button-group 等隐藏态 UI——文档内容元素不带 data-show；
- *  data-role 全族仅 4 种 handle；另含 copy-button/block-handle），grep
- *  @milkdown 组件库枚举核对。 */
+/** R16 fix-1：克隆净化——剔除克隆内的编辑器 UI 挂件。 */
 function sanitizeCloneWidgets(clone: Element): void {
   try {
     const junk = clone.querySelectorAll(
@@ -1235,107 +1346,114 @@ function sanitizeCloneWidgets(clone: Element): void {
   }
 }
 
-/** 克隆量测：候选块 clone 进尺内量 offsetHeight（与 learnVisibleSizes 同
- *  度量口径，空块 h=0 也入表——否则永不入表会被逐帧重克隆），学进高度
- *  表。尺内布局自成子树——编辑器文档零扰动。R15：量前先做公式终态化；
- *  尺宽取真实 .ProseMirror 的 clientWidth（内容宽精确一致）——r14 版按
- *  候选块自身宽设尺宽，尺继承了 ProseMirror 的水平 padding
- *  （global.css：28px clamp(24px,6vw,64px)），克隆内容宽 = 块宽 − 2×padding
- *  ⇒ 临界换行段落多折一行 = pin 高一行（r15-fix5 实锤 dh=-16~-24 成族，
- *  全部 decoP=true 的变现缩跳）。R16：量前先做克隆净化（fix-1）。 */
-function warmMeasureByClone(el: Element, node: PMNode, widthPx: number): boolean {
+/** 克隆量测（R19：精确 content-box 口径 + 尺宽缓存防冗余样式失效）。
+ *  返回 CvSize（成功入表或取得尺寸）、"budget"（公式冷算预算耗尽，可下帧重试）、
+ *  或 null（无布局/失败）。 */
+function warmMeasureByCloneSize(
+  el: Element,
+  node: PMNode,
+  rulerW: number,
+  coldMax = FINALIZE_COLD_MAX_SCROLL
+): CvSize | "budget" | null {
   const ruler = ensureWarmRuler();
-  if (!ruler) return false;
+  if (!ruler) return null;
   const t0 = performance.now();
   try {
-    let rulerW = widthPx;
-    try {
-      // 元素引用缓存（增量审查 P2：逐块 document.querySelector 在滚动帧
-      // 占比可观）；断连时重查。clientWidth 是属性读（尺为 absolute 出流，
-      // 尺内替换不脏真实 PM 的布局）。
-      if (!warmPmEl || !warmPmEl.isConnected) {
-        warmPmEl = document.querySelector<HTMLElement>(
-          ".mditor-milkdown .ProseMirror:not(.cv-warm-ruler)"
-        );
-      }
-      if (warmPmEl && warmPmEl.clientWidth > 0) rulerW = warmPmEl.clientWidth;
-    } catch {
-      /* 回退候选块宽 */
+    const wStr = `${Math.max(1, Math.round(rulerW))}px`;
+    if (wStr !== warmRulerWidthStr) {
+      ruler.style.width = wStr;
+      warmRulerWidthStr = wStr;
     }
-    ruler.style.width = `${Math.max(1, Math.round(rulerW))}px`;
     const clone = el.cloneNode(true) as Element;
     sanitizeCloneWidgets(clone);
-    if (!finalizeCloneMath(clone)) return false;
+    if (!finalizeCloneMath(clone, coldMax)) return "budget";
     ruler.replaceChildren(clone);
-    const h = (clone as HTMLElement).offsetHeight;
-    const w = (clone as HTMLElement).offsetWidth || ruler.offsetWidth;
-    const learned = w > 0 && noteCvSize(hashNode(node), w, h);
+    const box = measureContentBox(clone as HTMLElement);
+    if (!box) return null;
+    // 未挂载代码块占位只返回尺寸用于当次 pin，待挂载后由 refreshCvPinForBlock 入永久表；
+    // 其余块直接入内容寻址表。
+    if (!isUnmountedCodePlaceholder(el)) {
+      noteCvSize(hashNode(node), box.w, box.h);
+    }
     const dt = Math.round((performance.now() - t0) * 10) / 10;
     warmStats.cloneMsTotal += dt;
     if (dt > warmStats.cloneMsMax) warmStats.cloneMsMax = dt;
     warmStats.lastCloneMs.push(dt);
     if (warmStats.lastCloneMs.length > 64) warmStats.lastCloneMs.shift();
-    return learned;
+    return box;
   } catch {
-    return false;
+    return null;
   } finally {
     try {
-      ruler.replaceChildren(); // 立即清空：不积累尺内布局成本
+      ruler.replaceChildren();
     } catch {
       /* never throw */
     }
   }
 }
 
-/** 已学待装饰的块区间队列（每块一条 [from,to)；拆平去重 + 分段派发）。
- *  四条实测教训（r14-attrib / r14-ruler2 / r14-ruler3 / r15 轮）：
- *   * 不走 scheduleRebuild（整树分片重建）——idle 持续学块会不断重启整树
- *     序列（1MB 档单派发 ~70ms × 数百片 × 反复重启 = 主线程机枪）；
- *   * 不做跨行程大并集——并集窗口随行程涨到数百块，一次派发重写全部
- *     style attr + 大面积重排（p95 秒级长帧）；
- *   * **不做「超预算簇拆回单块续拍」**——r15 实锤：相邻单块下一拍又合并
- *     回同一个超预算簇，无限顺延零派发（settle 期末带内装饰覆盖仅 12/37，
- *     未装饰块 3em↔真高变现 = +168/+197 大生长族）。改为拆平去重后按序
- *     分段，段是排序前缀的连续块，每拍必有派发进度；
- *   * 上方向块高变化的位移**必须同帧补偿**——视口上方任何高度变化都平
- *     移视口内容（与浏览器变现同物理），每段派发后同任务读哨兵差值补写
- *     scrollTop（R7 Fix-B v3 同步化纪律：dispatch → flush → 补偿 → paint，
- *     零帧可见窗口），段级（≤单段块数）补偿防多段累计撞上哨兵防护线。 */
-const warmDecoQueue: { from: number; to: number }[] = [];
-let warmDecoTimer: number | null = null;
-/** 装饰派发防抖（ms）：滚过一簇块的写入合并成一拍（用户滚动中的节拍）。 */
-const WARM_DECO_DEBOUNCE_MS = 150;
-/** 滚动中单拍派发的块数上限（派发重写 style + 重排的失效面预算）。 */
-const WARM_DECO_MAX_BLOCKS = 24;
-/** 静止期单拍派发的块数上限（预热/整树填表的大批量走这里；时间预算兜底）。 */
-const WARM_DECO_IDLE_BLOCKS = 160;
-/** 静止期预算的自适应状态（超时减半/空闲恢复；userActive 恒复位默认）。 */
-let warmIdleBudget = WARM_DECO_IDLE_BLOCKS;
-let lastTickMs = 0;
-/** 单拍派发的时间预算（ms）：超时即停拍续拍（自适应节流）。 */
-const WARM_DECO_TIME_BUDGET_MS = 8;
-/** 静止期队列积压的快拍节拍（ms；无积压回 DEBOUNCE）。 */
-const WARM_DECO_FAST_MS = 60;
-/** 队列容量上限（防御性：超出丢弃最旧——装饰缺失由编辑停顿整树重建兜底）。 */
-const WARM_DECO_QUEUE_CAP = 4096;
-/** 派发补偿限幅（段级；与 scrollDebug ANCHOR_COMP_MAX 同量级——pin 落地
- *  的位移是真实位移，必须全补，2000 限幅会把大段位移裁成可见跳变）。 */
-const WARM_DECO_COMP_MAX = 8000;
-/** 派发补偿的哨兵瞬移防护线（超过视为哨兵失效/换块，弃补交 anchor-comp）。 */
-const WARM_DECO_SENTINEL_GUARD_PX = 12000;
-/** 自写补偿（cvdeco-comp，经 scrollDebug 共享期望值登记）的 scroll 事件抑制窗（ms）。 */
-const WARM_SELF_WRITE_MATCH_MS = 250;
-
-/** 派发段补偿量（纯函数供单测）：亚像素死区外全补，达瞬移防护线弃补。 */
-export function decoAnchorComp(anchor0: number, anchor1: number): number {
-  const d = anchor1 - anchor0;
-  if (Math.abs(d) < 1) return 0;
-  if (Math.abs(d) >= WARM_DECO_SENTINEL_GUARD_PX) return 0;
-  return Math.max(-WARM_DECO_COMP_MAX, Math.min(WARM_DECO_COMP_MAX, d));
+/** 兼容旧签名的布尔封装（测试出口 measureByClone 复用）。 */
+function warmMeasureByClone(el: Element, node: PMNode, widthPx: number): boolean {
+  const r = warmMeasureByCloneSize(el, node, resolveRulerWidth(widthPx), FINALIZE_COLD_MAX_SCROLL);
+  return r !== null && r !== "budget";
 }
 
-/** 运行期开关（window.__cvBandWarmCfg = { on: false } 关闭；测量基线臂
- *  专用，对齐 blockPreMount __blockPreMountCfg 惯例）。 */
+/* -------------------------------------------------------------------------- */
+/* R18/R19：统一哨兵补偿直写通道（零 PM dispatch，同帧 paint 前补齐）           */
+/* -------------------------------------------------------------------------- */
+
+/** 段级补偿的单次限幅与瞬移防护（px）。限幅默认固定值；R20 起调用方按本批 pin 总高
+ *  放宽限幅——恢复覆盖窗一拍可给几十个块落 pin，合法位移轻松上万 px（271KB 档切回
+ *  实测 +9166/+10869px/帧），固定 8000 上限会把合法位移截成半截补偿：视口顶块
+ *  换人、落位内容跳变。瞬移防护仍按「限幅 + 固定冗余」兜底。 */
+const WARM_DECO_COMP_MAX = 8000;
+const WARM_DECO_SENTINEL_GUARD_PX = 12000;
+/** 限幅之上的瞬移冗余（px）：防护线 = max(12000, 限幅 + 冗余)——默认限幅 8000
+ *  时正好是 R15 的 12000（旧行为原样保留），只有按批放宽限幅时才跟着上移。 */
+const WARM_DECO_SLACK_PX = 4000;
+const WARM_SELF_WRITE_MATCH_MS = 250;
+const WARM_DECO_NO_ANCHOR_MAX = 8;
+const WARM_RETRY_MS = 60;
+let warmDecoNoAnchorStreak = 0;
+
+export function decoAnchorComp(anchor0: number, anchor1: number, limit = WARM_DECO_COMP_MAX): number {
+  const d = anchor1 - anchor0;
+  if (Math.abs(d) < 1) return 0;
+  if (Math.abs(d) >= Math.max(WARM_DECO_SENTINEL_GUARD_PX, limit + WARM_DECO_SLACK_PX)) return 0;
+  return Math.max(-limit, Math.min(limit, d));
+}
+
+/** R20：一批 pin 写入的补偿限幅——本批 pin 总高 + 冗余，不低于固定值。
+ *  哨兵在写前同任务内选取、写后量同一个元素的 docTop 差，位移再大也是真实
+ *  位移；按本批可造成的最大高度变化放宽限幅即可，不放开瞬移防护。纯函数。 */
+export function decoCompLimitFor(items: readonly { h: number }[]): number {
+  let sum = 0;
+  for (const it of items) sum += Math.max(0, it.h);
+  return Math.max(WARM_DECO_COMP_MAX, Math.round(sum + WARM_DECO_SLACK_PX));
+}
+
+function pickWarmSentinel(
+  host: HTMLElement,
+  view: EditorView
+): { el: Element; docTop: number } | null {
+  try {
+    const hostTop = host.getBoundingClientRect().top;
+    const kids = view.dom.children;
+    const ai = warmAnchorIdx(kids, hostTop);
+    if (ai < 0) return null;
+    for (let k = ai; k < Math.min(kids.length, ai + 9); k++) {
+      const el = kids[k];
+      const r = el.getBoundingClientRect();
+      if (r.height > 0 && r.width > 0) {
+        return { el, docTop: r.top + host.scrollTop };
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 function warmCfgOn(): boolean {
   try {
     const c = (window as unknown as { __cvBandWarmCfg?: { on?: boolean } }).__cvBandWarmCfg;
@@ -1345,155 +1463,56 @@ function warmCfgOn(): boolean {
   }
 }
 
-function warmScheduleDeco(from: number, to: number): void {
-  if (!warmCfgOn()) return;
-  if (warmDecoQueue.length >= WARM_DECO_QUEUE_CAP) warmDecoQueue.shift();
-  warmDecoQueue.push({ from, to });
-  if (warmDecoTimer != null) return;
-  warmDecoTimer = window.setTimeout(warmDecoTick, WARM_DECO_DEBOUNCE_MS);
-}
+/** R19 统一受控直写 + 哨兵同步补偿：
+ *  在单次 view.domObserver.stop/start 内把整批 contain-intrinsic-size 写入 DOM
+ * （~0.05ms，零 ProseMirror 事务与 O(N×M) 对账），随后在同任务 paint 前读哨兵
+ *  差值补写 host.scrollTop。返回 true 表示已落地，false 表示因无哨兵/composing
+ *  暂缓（调用方可重试）。 */
+function applyPinBatchWithComp(
+  view: EditorView,
+  host: HTMLElement,
+  items: PinItem[],
+  countAsCoverFlush = false
+): boolean {
+  if (items.length === 0) return true;
+  if (view.composing) return false;
+  if (host.dataset.smoothJump !== undefined) {
+    warmStats.decoCompSkipSj++;
+    return false;
+  }
+  const sentinel = pickWarmSentinel(host, view);
+  if (!sentinel) {
+    warmStats.decoCompSkipNoAnchor++;
+    if (++warmDecoNoAnchorStreak < WARM_DECO_NO_ANCHOR_MAX) {
+      return false;
+    }
+  } else {
+    warmDecoNoAnchorStreak = 0;
+  }
 
-function warmDecoTick(): void {
-  warmDecoTimer = null;
-  const view = warmView;
-  if (!warmCfgOn()) {
-    warmDecoQueue.length = 0;
-    return;
-  }
-  if (!view || !view.dom.isConnected || warmDecoQueue.length === 0) return;
-  // R17 fix-9：落位梯子在飞时派发会移动文档、打断锚块判据——顺延（队列
-  // 保留，梯子收尾后由覆盖链 flush 或本定时器继续）。
-  {
-    const host0 = findWarmHost();
-    if (host0 && host0.dataset.smoothJump !== undefined) {
-      if (warmDecoTimer == null) {
-        warmDecoTimer = window.setTimeout(warmDecoTick, WARM_DECO_FAST_MS);
-      }
-      return;
+  let wroteCount = 0;
+  const ok = withViewObserverPaused(view, () => {
+    for (const item of items) {
+      if (!item.el.isConnected) continue;
+      if (writePinToEl(item.el, item.w, item.h)) wroteCount++;
     }
-  }
-  const host = findWarmHost();
-  if (!host) return;
-  // 拆平去重（by from）：重复学测/预热与 sweep 并流会塞进重复区间。
-  // 排序：按「距当前视口锚块的文档距离」升序——落地序 = 变现序（近视口
-  // 先落地）。r15-fix8 教训：按 warmDir 全局 ASC/DESC 排序会把静止期的
-  // 大批量 pin（预热整树填表）派到文档顶部，当前视口带反而最后——settle
-  // 期末带内装饰覆盖 0/45，首轮滚动补落 = 开场跳变。
-  const byFrom = new Map<number, number>();
-  for (const r of warmDecoQueue) {
-    const prevTo = byFrom.get(r.from);
-    if (prevTo === undefined || r.to > prevTo) byFrom.set(r.from, r.to);
-  }
-  warmDecoQueue.length = 0;
-  const anchorPos = (() => {
-    try {
-      const hostTop = host.getBoundingClientRect().top;
-      const kids = view.dom.children;
-      const ai = warmAnchorIdx(kids, hostTop);
-      if (ai >= 0) {
-        const $p = view.state.doc.resolve(view.posAtDOM(kids[ai], 0));
-        return $p.depth >= 1 ? $p.before(1) : -1;
-      }
-    } catch {
-      /* never throw */
-    }
-    return -1;
-  })();
-  const singles = [...byFrom.entries()]
-    .map(([from, to]) => ({ from, to }))
-    .sort((a, b) =>
-      anchorPos >= 0
-        ? Math.abs(a.from - anchorPos) - Math.abs(b.from - anchorPos)
-        : warmDir === -1
-          ? b.from - a.from
-          : a.from - b.from
-    );
-  // 用户滚动中（500ms 窗）：小段慢拍让出主线程；静止期：大段快拍（预热
-  // 整树填表的落地通道）。R17 fix-6：恢复覆盖窗内一律按静止档（大预算、
-  // 快节拍）——此时用户尚未交互，落位带的装饰必须赶在首滚前完成；
-  // prewarmShouldYield 翻真（用户已滚）即自动回普通节拍。
-  const inCover = performance.now() < restoreCoverUntil;
-  const userActive = !inCover && prewarmShouldYield(lastUserScrollAt, performance.now());
-  // 静止期预算自适应（R15 审查 P2）：块数上限不约束单段 dispatch 的同步
-  // 耗时（视图对账在 1MB 档可超 8ms）——超时下拍减半（下限 24），整拍
-  // 低于预算一半则向默认恢复，防 60ms 节拍的长任务链（旧「机枪」弱化版）。
-  if (userActive) {
-    warmIdleBudget = WARM_DECO_IDLE_BLOCKS;
-  } else if (lastTickMs > WARM_DECO_TIME_BUDGET_MS * 2) {
-    warmIdleBudget = Math.max(WARM_DECO_MAX_BLOCKS, Math.ceil(warmIdleBudget / 2));
-  } else if (lastTickMs < WARM_DECO_TIME_BUDGET_MS / 2 && warmIdleBudget < WARM_DECO_IDLE_BLOCKS) {
-    warmIdleBudget = Math.min(WARM_DECO_IDLE_BLOCKS, warmIdleBudget * 2);
-  }
-  lastTickMs = 0;
-  // R17 fix-12：覆盖窗内段预算细分（≤24 块/段）——大段一次 rebuild-slice
-  // 派发 + 补偿 flush 的强重排是 50-100ms longtask，把帧距拉到 ~75ms，反应
-  // 窗（梯子+300ms）只装得下 3-4 帧（r17f11A1/A2 实锤：同一代码覆盖
-  // 17/17 vs 5/10 全看帧运气）。细分后首拍即落近视口块（排序保证近视口
-  // 先），帧距回 ~50ms，窗内 6-8 帧；远带分帧续派。
-  const budgetBlocks = inCover
-    ? WARM_DECO_MAX_BLOCKS
-    : userActive
-      ? WARM_DECO_MAX_BLOCKS
-      : warmIdleBudget;
-  const t0 = performance.now();
-  let i = 0;
-  while (i < singles.length) {
-    // 分段：排序后连续（段 to 与下块 from 相接/相交）且 ≤budgetBlocks 的块
-    // 并成一段，一次 rebuild-slice 派发 + 段级同步补偿。段区间 = [min(from),
-    // max(to))——上滚方向按 from 降序排序时首块 from 最大，必须取 min 才能
-    // 把段内全部块罩进派发区间（取 singles[i].from 会让上滚段只罩住首块，
-    // 段内其余块的 pin 全部漏派）。
-    let j = i;
-    let segTo = singles[i].to;
-    let segFrom = singles[i].from;
-    while (
-      j + 1 < singles.length &&
-      j + 1 - i < budgetBlocks &&
-      singles[j + 1].from <= segTo
-    ) {
-      j++;
-      segTo = Math.max(segTo, singles[j].to);
-      segFrom = Math.min(segFrom, singles[j].from);
-    }
-    // 哨兵 0：视口顶块 docTop（同块复测；失效时重选）。
-    let anchor0: number | null = null;
-    let anchorEl: Element | null = null;
-    {
-      const hostTop = host.getBoundingClientRect().top;
-      const kids = view.dom.children;
-      const ai = warmAnchorIdx(kids, hostTop);
-      if (ai >= 0) {
-        const r = kids[ai].getBoundingClientRect();
-        if (r.height > 0) {
-          anchor0 = r.top + host.scrollTop;
-          anchorEl = kids[ai];
-        }
-      }
-    }
-    try {
-      view.dispatch(
-        view.state.tr.setMeta(cvIntrinsicKey, {
-          type: "rebuild-slice",
-          from: segFrom,
-          to: segTo,
-        })
-      );
-      warmStats.decoDispatched++;
-    } catch {
-      /* 段派发失败（多为编辑后陈旧区间）：本段放弃，编辑停顿整树重建兜底 */
-    }
-    // 段级同步补偿：派发后同任务 flush 读哨兵差值，paint 前补写 scrollTop。
-    // 恢复梯子在飞让位（残余交梯子收尾后的 anchor-comp）。
-    if (
-      anchor0 != null &&
-      anchorEl &&
-      anchorEl.isConnected &&
-      host.dataset.smoothJump === undefined
-    ) {
+  });
+  if (!ok) return false;
+  if (wroteCount === 0) return true;
+
+  warmStats.decoDispatched++;
+  if (countAsCoverFlush) warmStats.restoreCoverFlushes++;
+
+  if (sentinel) {
+    if (!sentinel.el.isConnected) {
+      warmStats.decoCompSkipStale++;
+    } else if (host.dataset.smoothJump !== undefined) {
+      warmStats.decoCompSkipSj++;
+    } else {
       try {
-        const r = anchorEl.getBoundingClientRect(); // flush：新占位生效
+        const r = sentinel.el.getBoundingClientRect();
         if (r.height > 0) {
-          const comp = decoAnchorComp(anchor0, r.top + host.scrollTop);
+          const comp = decoAnchorComp(sentinel.docTop, r.top + host.scrollTop, decoCompLimitFor(items));
           if (comp !== 0) {
             noteExpectedScrollWrite(host.scrollTop + comp, comp);
             noteScrollWrite("cvdeco-comp");
@@ -1504,60 +1523,78 @@ function warmDecoTick(): void {
           }
         }
       } catch {
-        /* 补偿失败：残差交 anchor-comp 兜底 */
+        /* 补偿失败交 anchor-comp 兜底 */
       }
     }
-    i = j + 1;
-    if (
-      performance.now() - t0 >
-        (inCover ? WARM_RESTORE_DECO_BUDGET_MS : WARM_DECO_TIME_BUDGET_MS) &&
-      i < singles.length
-    ) {
-      break;
-    }
   }
-  // 未派发的原样回队（保持单块粒度——排序分段每拍必有进度，不会重组出
-  // 永远派不动的超预算簇）。队列满则丢最旧（整树重建兜底；已学未装饰的
-  // 欠账由 sweep 的 learned 候选兜底重排——candidateOf P1-3）。
-  for (; i < singles.length; i++) {
-    if (warmDecoQueue.length < WARM_DECO_QUEUE_CAP) warmDecoQueue.push(singles[i]);
+  return true;
+}
+
+function flushWarmPendingPins(countAsCoverFlush = false): void {
+  if (warmRetryTimer != null) {
+    window.clearTimeout(warmRetryTimer);
+    warmRetryTimer = null;
   }
-  lastTickMs = performance.now() - t0;
-  if (warmDecoQueue.length > 0 && warmDecoTimer == null) {
-    // 覆盖窗内遗留：60ms 快拍兜底即可——主驱动力是覆盖链的逐帧 flush
-    // （fix-6），本定时器只是防覆盖链异常中断的保险丝。
-    const delay = inCover
-      ? WARM_DECO_FAST_MS
-      : !userActive && warmDecoQueue.length > 64
-        ? WARM_DECO_FAST_MS
-        : WARM_DECO_DEBOUNCE_MS;
-    warmDecoTimer = window.setTimeout(warmDecoTick, delay);
+  const view = warmView;
+  if (!warmCfgOn() || !view || !view.dom.isConnected || warmPendingPins.size === 0) {
+    if (!warmCfgOn()) warmPendingPins.clear();
+    return;
+  }
+  const host = findWarmHost();
+  if (!host) return;
+  if (host.dataset.smoothJump !== undefined) {
+    scheduleWarmPinRetry();
+    return;
+  }
+  const items: PinItem[] = [];
+  for (const [el, size] of warmPendingPins) {
+    if (el.isConnected) items.push({ el, w: size.w, h: size.h });
+  }
+  if (items.length === 0) {
+    warmPendingPins.clear();
+    return;
+  }
+  if (applyPinBatchWithComp(view, host, items, countAsCoverFlush)) {
+    warmPendingPins.clear();
+  } else {
+    scheduleWarmPinRetry();
   }
 }
 
-/** 带内未学块扫描与克隆量测（sweep/idle 共用）。
- *  dir=-1 只扫上方带（上滚前方）；dir=1 只扫下方带；dir=0 双侧（idle）。
- *  返回 {measured, capped}：capped = 带内仍有候选（扫描窗满/预算截断）。 */
+function scheduleWarmPinRetry(): void {
+  if (warmRetryTimer != null) return;
+  warmRetryTimer = window.setTimeout(() => {
+    warmRetryTimer = null;
+    flushWarmPendingPins(false);
+  }, WARM_RETRY_MS);
+}
+
+/** 对处于视口上方 c-v 跳过态的块执行一次性缓存公式预绘（零布局、零冷算）。 */
+function prePaintSkippedBlockOnce(el: Element): void {
+  if (prePaintedBlocks.has(el)) return;
+  prePaintedBlocks.add(el);
+  paintCachedMathInBlock(el);
+}
+
+/** 带内未学块扫描、克隆量测与同帧直写（sweep / idle / restore 共用）。 */
 function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; capped: boolean } {
   const view = warmView;
   if (!view || !view.dom.isConnected || !warmCfgOn()) return { measured: 0, capped: false };
   const host = findWarmHost();
   if (!host || !warmRichVisible(host)) return { measured: 0, capped: false };
-  // 恢复梯子/平滑跳转在飞：让位（idle 稍后补——装饰重建会打断梯子判据）。
-  // R17 fix-9 例外：restore 档**只量测/入队不派发**（派发由 tick/flush 对
-  // sj 让位保证），梯子飞行期的空转帧正好用于带内预量测。
-  if (host.dataset.smoothJump !== undefined && kind !== "restore") {
+  const sjActive = host.dataset.smoothJump !== undefined;
+  if (sjActive && kind !== "restore") {
     warmStats.skipped++;
     return { measured: 0, capped: false };
   }
-  // 字体未就绪不量（P0-3：fallback 度量会整批污染高度表）。
   if (!cvFontsReady) {
     warmStats.skipped++;
     return { measured: 0, capped: false };
   }
   if (kind === "scroll") warmStats.sweeps++;
-  else if (kind === "restore") warmStats.restoreSweeps++; // 观测口径单列（审查 P2-3）
+  else if (kind === "restore") warmStats.restoreSweeps++;
   else warmStats.idleSweeps++;
+
   const t0 = performance.now();
   const hostRect = host.getBoundingClientRect();
   const kids = view.dom.children;
@@ -1565,11 +1602,12 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
   if (n === 0) return { measured: 0, capped: false };
   const ai = warmAnchorIdx(kids, hostRect.top);
   if (ai < 0) return { measured: 0, capped: false };
-  const band = (kind === "restore" ? WARM_RESTORE_BAND_PX : WARM_BAND_PX) + warmStepMargin;
-  const dir: -1 | 0 | 1 = kind === "scroll" ? (warmDir === 0 ? 0 : (warmDir as 1 | -1)) : 0;
 
-  /** 孩子 el → 顶层块定位（widget/内层元素/异常 → null；posAtDOM 精确映射，
-   *  learnVisibleSizes topLevelNodeOf 同款）。 */
+  const baseBand = (kind === "restore" ? WARM_RESTORE_BAND_PX : WARM_BAND_PX) + warmStepMargin;
+  const dir: -1 | 0 | 1 = kind === "scroll" ? (warmDir === 0 ? 0 : (warmDir as 1 | -1)) : 0;
+  const rulerW = resolveRulerWidth(hostRect.width);
+  const coldMax = kind === "scroll" ? FINALIZE_COLD_MAX_SCROLL : FINALIZE_COLD_MAX_IDLE;
+
   const locateBlock = (el: Element): { pos: number; node: PMNode } | null => {
     try {
       const $p = view.state.doc.resolve(view.posAtDOM(el, 0));
@@ -1581,41 +1619,21 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
       return null;
     }
   };
-  /** 候选判定（**纯读**，不写 DOM）。已装饰（style 含 pin/c-v）→ null（零
-   *  成本跳过不占预算——否则已装饰的近视口块会把帧预算烧光，带深处块
-   *  永远轮不到，r14-ab 首轮饥饿实锤）；
-   *  定位失败 → null；**已学但装饰未落地**（表命中而无 style——队列溢出丢
-   *  派发/上滚段漏派的历史欠账）→ 返回 learned 候选：跳过量测直接重排装
-   *  饰（R15 审查 P1-3：否则这些块「已学未装饰」永久裸奔——sweep 因表命
-   *  中跳过、变现照旧 3em↔真高跳变，恰是本机制要消灭的形态）。 */
-  const candidateOf = (el: Element): { pos: number; node: PMNode; learned: boolean } | null => {
+
+  const candidateOf = (
+    el: HTMLElement
+  ): { pos: number; node: PMNode; existing: CvSize | undefined } | null => {
     if (el.classList.contains("ProseMirror-widget")) return null;
-    const style = el.getAttribute("style") ?? "";
-    if (style.includes("contain-intrinsic-size") || style.includes("content-visibility")) {
+    if (
+      el.style.getPropertyValue("contain-intrinsic-size") ||
+      el.style.getPropertyValue("content-visibility") ||
+      warmPendingPins.has(el)
+    ) {
       return null;
     }
     const loc = locateBlock(el);
     if (loc == null) return null;
-    return { ...loc, learned: cvSizeFor(hashNode(loc.node)) != null };
-  };
-  /** 执行量测（**写**）：克隆入表 + 排装饰 + 计账。learned 候选跳过量测只
-   *  补排装饰；学不进（异常几何/公式预算外）计入 attempts 防逐帧重克隆。 */
-  const measureOne = (
-    el: Element,
-    widthPx: number,
-    loc: { pos: number; node: PMNode; learned: boolean }
-  ): void => {
-    if (!loc.learned) {
-      if (!warmMeasureByClone(el, loc.node, widthPx)) {
-        attempts++; // noLearn：占预算（防无界重克隆）
-        return;
-      }
-      warmStats.measured++;
-      measured++;
-      if (kind === "idle") warmStats.idleMeasured++;
-    }
-    warmScheduleDeco(loc.pos, loc.pos + loc.node.nodeSize);
-    attempts++;
+    return { ...loc, existing: cvSizeFor(hashNode(loc.node)) };
   };
 
   let measured = 0;
@@ -1627,67 +1645,119 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
       : kind === "restore"
         ? WARM_RESTORE_MAX_BLOCKS
         : WARM_MAX_BLOCKS;
+  const frameBudget =
+    kind === "restore" ? WARM_RESTORE_FRAME_BUDGET_MS : WARM_FRAME_BUDGET_MS;
+
+  const shouldStop = (): boolean =>
+    attempts >= maxBlocks || (attempts > 0 && performance.now() - t0 >= frameBudget);
+
   const runBand = (order: "up" | "down"): void => {
-    // 停量守卫按 attempts（真正量过的候选数）计；restore 档用覆盖窗预算
-    // （fix-6：6ms/12 块的滚动节拍在反应窗内盖不完变现带——r17baseA2）。
-    const frameBudget =
-      kind === "restore" ? WARM_RESTORE_FRAME_BUDGET_MS : WARM_FRAME_BUDGET_MS;
-    const shouldStop = (): boolean =>
-      attempts >= maxBlocks || (attempts > 0 && performance.now() - t0 >= frameBudget);
-    // 两阶段（lazyInlineMath 同款读写分离纪律，R14 审查落地）：阶段一纯读
-    // gBCR 收集带内候选（≤预算，宽度一并缓存）——克隆写 DOM 会使布局
-    // dirty，交替读写会把每次克隆后的候选 gBCR 都变成强制 flush（O(候选)
-    // 次/帧）；阶段二统一克隆量测（写后不再读文档 gBCR，尺内布局自成子树）。
-    const cands: { el: Element; width: number; loc: { pos: number; node: PMNode; learned: boolean } }[] = [];
+    // R19 上滚滞回：主动上滚时先探测基础带（baseBand）内是否存在未加 pin 块。
+    // 若基础带内已 100% 覆盖则立即早退（零量测、零 DOM 写、零 scrollTop 写，
+    // 不打断合成线程平滑滚动）；一旦出现缺口，则一次推进到 baseBand + HYSTERESIS，
+    // 让后续 ~10 格滚轮全部走零写早退通道。
+    const useHysteresis = kind === "scroll" && order === "up";
+    const scanBand = useHysteresis ? baseBand + WARM_HYSTERESIS_PX : baseBand;
+
+    const cands: {
+      el: HTMLElement;
+      loc: { pos: number; node: PMNode; existing: CvSize | undefined };
+    }[] = [];
+    const skippedToPrePaint: HTMLElement[] = [];
+    let foundInsideBaseBand = false;
     let bandCapped = false;
-    const collect = (el: Element, width: number): void => {
-      const loc = candidateOf(el);
-      if (loc != null) cands.push({ el, width, loc });
-    };
+
     if (order === "up") {
       for (let i = ai - 1; i >= 0; i--) {
-        const el = kids[i];
+        const el = kids[i] as HTMLElement;
         const r = el.getBoundingClientRect();
-        if (r.height === 0 || r.width === 0) continue; // 无布局信息（隐藏子树）
-        if (r.bottom <= hostRect.top - band) break; // 越出预测带
-        collect(el, r.width);
-        if (cands.length >= maxBlocks) {
-          bandCapped = true; // 带内仍有候选 → 续帧
-          break;
+        if (r.height === 0 || r.width === 0) continue;
+        const dist = hostRect.top - r.bottom;
+        if (dist >= scanBand) break;
+        const inBase = dist < baseBand;
+        // 越过基础带但基础带内无任何缺口 → 滞回早退
+        if (useHysteresis && !inBase && !foundInsideBaseBand) break;
+        // 视口上方 c-v 跳过态（或恢复带内）：即便是已命中 store 的块，切标签
+        // 重建后其公式仍可能是占位态，收集起来零布局成本预绘已缓存公式。
+        if (!prePaintedBlocks.has(el) && (kind === "restore" || dist > 600)) {
+          skippedToPrePaint.push(el);
         }
+        const loc = candidateOf(el);
+        if (loc != null) {
+          if (inBase) foundInsideBaseBand = true;
+          cands.push({ el, loc });
+          if (cands.length >= maxBlocks) {
+            bandCapped = true;
+            break;
+          }
+        }
+      }
+      if (useHysteresis && !foundInsideBaseBand && cands.length === 0) {
+        // 仅做必要的跳过态已缓存公式预绘（零布局、不写 scrollTop），不触发任何量测或 pin 写
+        for (const el of skippedToPrePaint) prePaintSkippedBlockOnce(el);
+        return;
       }
     } else {
       let i = ai;
       while (i < n && kids[i].getBoundingClientRect().top < hostRect.bottom) i++;
       for (; i < n; i++) {
-        const el = kids[i];
+        const el = kids[i] as HTMLElement;
         const r = el.getBoundingClientRect();
         if (r.height === 0 || r.width === 0) continue;
-        if (r.top >= hostRect.bottom + band) break;
-        collect(el, r.width);
-        if (cands.length >= maxBlocks) {
-          bandCapped = true;
-          break;
+        if (r.top >= hostRect.bottom + baseBand) break;
+        const loc = candidateOf(el);
+        if (loc != null) {
+          cands.push({ el, loc });
+          if (cands.length >= maxBlocks) {
+            bandCapped = true;
+            break;
+          }
         }
       }
     }
-    // 阶段二：统一量测（写）；时钟守卫在此生效（读循环无重活无需守卫）。
+
+    // 阶段二：统一克隆量测（写尺）+ 入队待落 pin + 跳过态公式预绘。
     for (const c of cands) {
-      measureOne(c.el, c.width, c.loc);
+      if (c.loc.existing) {
+        warmPendingPins.set(c.el, c.loc.existing);
+        attempts++;
+      } else {
+        const sz = warmMeasureByCloneSize(c.el, c.loc.node, rulerW, coldMax);
+        if (sz && sz !== "budget") {
+          warmStats.measured++;
+          measured++;
+          if (kind === "idle") warmStats.idleMeasured++;
+          warmPendingPins.set(c.el, sz);
+        }
+        attempts++;
+      }
+      if (order === "up") {
+        // 量测完 finalizeCloneMath 已把本块公式写入 katexCache，立即趁跳过态预绘进真实 DOM。
+        prePaintedBlocks.delete(c.el);
+        prePaintSkippedBlockOnce(c.el);
+      }
       if (shouldStop()) {
         capped = true;
-        return;
+        break;
       }
     }
-    if (bandCapped) {
-      capped = true;
-      return;
-    }
+    // 其余已加 pin 但尚未预绘的上方跳过态块（如 tab-restore 水合块）补齐预绘。
+    for (const el of skippedToPrePaint) prePaintSkippedBlockOnce(el);
+    if (bandCapped) capped = true;
   };
-  // 上带优先（上滚是抖动主剖面）；idle 双侧（上先）。
+
+  // 上带优先（上滚是主剖面）；idle / restore 双侧（上先）。
   if (dir !== 1) runBand("up");
-  if (dir !== -1 && attempts < maxBlocks) runBand("down");
+  if (dir !== -1 && attempts < maxBlocks && performance.now() - t0 < frameBudget) {
+    runBand("down");
+  }
   if (capped) warmStats.capped++;
+
+  // R19：同 rAF 帧内立即直写 DOM + 哨兵同步补偿（零 150ms 防抖、零 PM dispatch）。
+  // 恢复梯子飞行期（sjActive）暂存 warmPendingPins，收尾首拍一次性落地。
+  if (!sjActive && warmPendingPins.size > 0) {
+    flushWarmPendingPins(kind === "restore");
+  }
   return { measured, capped };
 }
 
@@ -1749,9 +1819,6 @@ function warmHookOnce(): void {
   };
   window.addEventListener("touchend", resetTouch, { capture: true, passive: true });
   window.addEventListener("touchcancel", resetTouch, { capture: true, passive: true });
-  // R13 blockPreMount 同款：滚动条拖拽/键滚/程序化滚动的公共信号是宿主滚动
-  // 体的 scroll 事件（capture 挂 window——scroll 不冒泡）。自写补偿
-  // （cvdeco-comp）的 scroll 事件按登记期望值吞掉（不驱动、不污染方向/步进）。
   window.addEventListener(
     "scroll",
     (e: Event) => {
@@ -1761,10 +1828,6 @@ function warmHookOnce(): void {
       const t = e.target;
       if (t !== host && t !== document && t !== document.scrollingElement) return;
       const y = host.scrollTop;
-      // 自写补偿（anchor-comp / cvdeco-comp / mathpump-comp，经共享期望值
-      // 登记）按 seq 去重吞掉（R15 审查 P0-1：消费式匹配会让先注册的监听
-      // 抢走登记、math 泵侧把补偿当用户滚动）；吞掉同时推进基线（P1-1：
-      // 不推进的话下一真实事件的 dy 会掺入补偿量，方向/步进失真、误触重排）。
       const selfWriteSeq = matchExpectedScrollWrite(y, WARM_SELF_WRITE_MATCH_MS);
       if (selfWriteSeq >= 0) {
         if (selfWriteSeq !== warmLastSelfWriteSeq) {
@@ -1783,16 +1846,18 @@ function warmHookOnce(): void {
       warmDir = dy > 0 ? 1 : -1;
       warmNoteStep(Math.abs(dy));
       warmStats.scrollMarks++;
+      // R19：大位移深跳（大纲/查找/滚动条拖到底部/End——臂 C 路径）落位深处时
+      // 上方带全冷，此前 warmDir=+1 只扫下方且 reseq 走先下后上。现在深跳立刻
+      // 启动上方优先的快覆盖窗（3200px）并以 aboveFirst=true 重排预热。
+      if (Math.abs(dy) >= Math.max(480, host.clientHeight * 0.5)) {
+        const deep = y > host.clientHeight;
+        if (deep && host.dataset.smoothJump === undefined) {
+          prewarmRestoreCover(WARM_RESTORE_COVER_MS);
+        }
+        schedulePrewarmResequence(deep);
+      }
       warmSchedule();
       warmScheduleIdle(WARM_IDLE_MIN_MS);
-      // R15 跳转重排序：大位移（大纲/查找/恢复梯子落位，≥max(480, 半视
-      // 口)）后以新视口带重启预热序——否则预热仍按开档视口的「先下后上」
-      // 序推进，跳到 90% 后上方深水区要等 phase③ 最后才覆盖（「初次上滚
-      // 抖动」的冷因）。去抖 400ms 收敛梯子序列；startCvPrewarm 自带覆盖
-      // 率快路径与代际顶替。
-      if (Math.abs(dy) >= Math.max(480, host.clientHeight * 0.5)) {
-        schedulePrewarmResequence();
-      }
     },
     { capture: true, passive: true }
   );
@@ -1803,16 +1868,19 @@ function warmHookOnce(): void {
   }
 }
 
-/** 大跳转后的预热重排序（去抖 400ms；单槽——新跳转顶替旧排程）。 */
 let resequenceTimer: number | null = null;
-function schedulePrewarmResequence(): void {
+function schedulePrewarmResequence(aboveFirst = false): void {
   if (resequenceTimer != null) window.clearTimeout(resequenceTimer);
   resequenceTimer = window.setTimeout(() => {
     resequenceTimer = null;
     try {
+      if (restoreCoverRaf != null) {
+        schedulePrewarmResequence(aboveFirst);
+        return;
+      }
       const view = warmView;
       if (view && view.dom.isConnected) {
-        startCvPrewarm(view, true);
+        startCvPrewarm(view, true, aboveFirst);
         scrollCount("prewarm.reseq");
       }
     } catch {
@@ -1821,28 +1889,9 @@ function schedulePrewarmResequence(): void {
   }, 400);
 }
 
-/** R17 fix-6：覆盖窗内的装饰立即派发（跳过 150ms 防抖）。先撤防抖定时器
- *  再同步执行 warmDecoTick——tick 入口自带 timer 置空，两者不会双跑；tick
- *  超预算回队的遗留由下一帧 cover 的 flush 或 60ms 保险丝继续清。 */
-function warmDecoFlushNow(): void {
-  if (warmDecoTimer != null) {
-    window.clearTimeout(warmDecoTimer);
-    warmDecoTimer = null;
-  }
-  if (warmDecoQueue.length > 0) {
-    warmStats.restoreCoverFlushes++;
-    warmDecoTick();
-  }
-}
-
-/** R17 fix-9：恢复落位覆盖链（express lane）独立入口——**梯子起点**调用
- *  （Editor.writeViewportTop 设 smoothJump 处），梯子收尾（hooks）再次调用
- *  刷新窗口。梯子在飞期间 warmFrame("restore") 只量测/入队不派发
- *  （warmDecoTick 对 sj 让位、flush 在此门控）——量测尺在屏外自成子树，
- *  对梯子零扰动；等梯子收尾时带内块已量完排队，首拍派发即可 1-2 个大段
- *  落地（此前从收尾才起量：反应窗 ~300ms 在 longtask 压力下只够 2-4 帧，
- *  r17fix6A2 实测覆盖 19/39、首滚跳 Σ749）。窗长由调用方给：梯子起点
- *  4000ms（容忍慢解析长梯），收尾刷新 1200ms（反应窗量级）。 */
+/** R17 fix-9 / R19：恢复落位/深跳覆盖链（express lane）。
+ *  零 PM dispatch 后每帧量测+直写仅需数毫秒，2-4 帧即可把 3200px 上方带
+ *  100% 铺满 pin 与公式预绘，用户首滚前即达终态。 */
 export function prewarmRestoreCover(windowMs = WARM_RESTORE_COVER_MS): void {
   try {
     if (!warmCfgOn()) return;
@@ -1856,54 +1905,51 @@ export function prewarmRestoreCover(windowMs = WARM_RESTORE_COVER_MS): void {
         return;
       }
       try {
-        // 用户已开始滚动：覆盖窗的专用长预算与滚动竞争主线程——立即退窗，
-        // 剩余覆盖交滚动路径 sweep（普通节拍）。
         if (prewarmShouldYield(lastUserScrollAt, performance.now())) {
           restoreCoverUntil = 0;
+          // 退窗前先把已在缓冲区的 pin 一次性落地（仅 ~0.05ms），不浪费已量测成果。
+          const h0 = findWarmHost();
+          if (h0 && h0.dataset.smoothJump === undefined && warmPendingPins.size > 0) {
+            flushWarmPendingPins(true);
+          }
           return;
         }
         const sk0 = warmStats.skipped;
         const r = warmFrame("restore");
         const skippedNow = warmStats.skipped > sk0;
         const host = findWarmHost();
-        if (!host || host.dataset.smoothJump === undefined) {
-          warmDecoFlushNow(); // 量测→装饰同帧接力（fix-6 核心；梯子在飞不派发）
+        if (host && host.dataset.smoothJump === undefined && warmPendingPins.size > 0) {
+          flushWarmPendingPins(true);
         }
-        prioritizeRestoreBandMath(); // 带内公式激活重扫（fix-7；幂等）
-        if (!r.capped && !skippedNow && warmDecoQueue.length === 0) {
+        if (
+          !r.capped &&
+          !skippedNow &&
+          warmPendingPins.size === 0 &&
+          (!host || host.dataset.smoothJump === undefined)
+        ) {
+          prioritizeRestoreBandMath();
           restoreCoverUntil = 0;
-          return; // 真完成（候选清空、队列清空且未让位）
+          return;
         }
         restoreCoverRaf = window.requestAnimationFrame(cover);
       } catch {
         /* never throw */
       }
     };
-    restoreCoverRaf = window.requestAnimationFrame(cover); // 量测走 rAF（纪律）
+    restoreCoverRaf = window.requestAnimationFrame(cover);
   } catch {
     /* never throw */
   }
 }
 
-/** R16 fix-3：恢复落位收尾的预热重排（上方优先序）。与 tab-restore 梯子
- *  同一时机调用（Editor.writeViewportTop 收尾）；去抖 400ms 等落位稳态，
- *  startCvPrewarm 的代际令牌保证与 scroll 驱动的 reseq 互不重复推进
- *  （后启动者顶替）。 */
 let restoreReseqTimer: number | null = null;
-/** R16 fix-4 的 cover rAF 链句柄（审查 P2-2：disarm 管辖 + 重入先撤）。 */
 let restoreCoverRaf: number | null = null;
+
 export function prewarmRestoreResequence(): void {
   try {
-    // ABAB 语义（审查待确认项）：off 时本出口整体 no-op，预热序/带内覆盖
-    // 回到 5.3.6 行为供基线臂（与 warmDecoTick 同门）。
     if (!warmCfgOn()) return;
     if (restoreReseqTimer != null) window.clearTimeout(restoreReseqTimer);
     const startRestSeq = (): void => {
-      // 吸收落位回声（审查 P1-1）：落位校正写入（可达数十 k px）触发的
-      // scroll 驱动 reseq（400ms 去抖、普通序）与本定时器几乎同时到期，
-      // 后启动的普通序以代际令牌顶替 aboveFirst 序——恰在「落位校正大」
-      // 的深部恢复场景（fix-3 靶点）失效。先撤旧序排程；t=400 之后用户
-      // 真实大跳转的 reseq 不受影响。
       if (resequenceTimer != null) {
         window.clearTimeout(resequenceTimer);
         resequenceTimer = null;
@@ -1914,10 +1960,6 @@ export function prewarmRestoreResequence(): void {
         scrollCount("prewarm.restore-reseq");
       }
     };
-    /** R17 fix-11：预热让位覆盖窗——aboveFirst 预热的克隆尺批（实测
-     *  300ms+/批）与覆盖链/泵在反应窗内抢帧（r17f9A2/A3 实锤：cover 只跑
-     *  3-4 帧即被首滚 yield，覆盖 18/35）。覆盖链在跑（restoreCoverRaf 未
-     *  收）就顺延，等带清空/退窗后再起重预热。 */
     const tryStartRestSeq = (): void => {
       if (restoreCoverRaf != null) {
         restoreReseqTimer = window.setTimeout(tryStartRestSeq, 400);
@@ -1933,9 +1975,6 @@ export function prewarmRestoreResequence(): void {
         /* never throw */
       }
     }, 400);
-    // R16 fix-4 / R17 fix-9：覆盖链独立入口（prewarmRestoreCover）。此处
-    // （梯子收尾）刷新窗口到反应窗量级并开始派发；梯子起点已先行量测
-    // （Editor.writeViewportTop 设 smoothJump 处调用）。
     prewarmRestoreCover();
   } catch {
     /* never throw */
@@ -1946,14 +1985,16 @@ function armCvWarm(view: EditorView): void {
   warmView = view;
   warmDir = 0;
   warmLastScrollTop = null;
+  warmPmEl = null;
+  prePaintedBlocks = new WeakSet<Element>();
   warmHookOnce();
-  // H4：开档/恢复落位后无输入窗口——idle 双侧带在用户第一滚之前清零
-  //（恢复梯子在飞时 warmFrame 让位，梯子收尾后轮询自然接管）。
   warmScheduleIdle(WARM_IDLE_MIN_MS);
 }
 
 function disarmCvWarm(): void {
   warmView = null;
+  warmPmEl = null;
+  warmRulerWidthStr = "";
   if (warmRaf != null) {
     window.cancelAnimationFrame(warmRaf);
     warmRaf = null;
@@ -1967,9 +2008,9 @@ function disarmCvWarm(): void {
     warmIdleRaf = null;
   }
   warmIdleDelayMs = WARM_IDLE_MIN_MS;
-  if (warmDecoTimer != null) {
-    window.clearTimeout(warmDecoTimer);
-    warmDecoTimer = null;
+  if (warmRetryTimer != null) {
+    window.clearTimeout(warmRetryTimer);
+    warmRetryTimer = null;
   }
   if (resequenceTimer != null) {
     window.clearTimeout(resequenceTimer);
@@ -1984,7 +2025,7 @@ function disarmCvWarm(): void {
     restoreCoverRaf = null;
   }
   restoreCoverUntil = 0;
-  warmDecoQueue.length = 0;
+  warmPendingPins.clear();
   if (warmRuler) {
     try {
       warmRuler.remove();
@@ -1995,26 +2036,26 @@ function disarmCvWarm(): void {
   }
 }
 
-/** 仅供测试（jsdom 无布局，量测数值路径由探针覆盖；此处暴露内部件供
- *  DOM 契约测试：尺挂载点/类名/清空纪律/重建 + R16 克隆净化 + R17 观测
- *  口径字段）。 */
 export function __cvWarmInternalsForTest(): {
   ensureRuler: () => HTMLDivElement | null;
   measureByClone: (el: Element, node: PMNode, widthPx: number) => boolean;
   sanitizeCloneWidgets: (clone: Element) => void;
+  finalizeMath: (clone: Element) => boolean;
   statsSnapshot: () => CvWarmStats;
 } {
   return {
     ensureRuler: ensureWarmRuler,
     measureByClone: warmMeasureByClone,
     sanitizeCloneWidgets,
+    finalizeMath: finalizeCloneMath,
     statsSnapshot: () => ({ ...warmStats }),
   };
 }
 
-/** 仅供测试。 */
 export function __resetCvWarmForTest(): void {
   disarmCvWarm();
+  hydrateGen++;
+  prewarmGen++;
   warmSteps.length = 0;
   warmStepMargin = 0;
   warmDir = 0;
@@ -2036,5 +2077,10 @@ export function __resetCvWarmForTest(): void {
   warmStats.skipped = 0;
   warmStats.restoreSweeps = 0;
   warmStats.restoreCoverFlushes = 0;
+  warmStats.decoCompSkipNoAnchor = 0;
+  warmStats.decoCompSkipStale = 0;
+  warmStats.decoCompSkipSj = 0;
+  warmDecoNoAnchorStreak = 0;
   restoreCoverUntil = 0;
+  prePaintedBlocks = new WeakSet<Element>();
 }

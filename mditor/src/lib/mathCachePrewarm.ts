@@ -30,6 +30,7 @@
 import type { EditorView } from "@milkdown/prose/view";
 import { katexCacheRemainingEntries, peekCached, renderToStringCached } from "./katexCache";
 import { lazyInlineMathEnabled, msSinceUserInput } from "./lazyInlineMath";
+import { isCvRestoreCoverActive } from "./cvMemory";
 
 /** 批内时间预算（ms）：对齐 cvMemory 的 PREWARM_MEASURE_BUDGET_MS。 */
 const PREWARM_BATCH_BUDGET_MS = 8;
@@ -106,8 +107,8 @@ export function startMathCachePrewarm(view: EditorView): void {
       if (gen !== prewarmGen) return; // 新预热顶替：批边界静默退出
       if (view.isDestroyed) return;
       if (!lazyInlineMathEnabled()) return;
-      if (mathPrewarmShouldYield(msSinceUserInput())) {
-        scheduleIdle(step); // 用户输入窗口内让路：不派发批次
+      if (mathPrewarmShouldYield(msSinceUserInput()) || isCvRestoreCoverActive()) {
+        scheduleIdle(step); // 用户输入或恢复覆盖窗内让路：不派发批次
         return;
       }
       const t0 = performance.now();

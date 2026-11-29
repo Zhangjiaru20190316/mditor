@@ -859,8 +859,14 @@ export function attachScrollWatch(host: HTMLElement): () => void {
   };
 
   /** 逐块比对（步频受控：窗口内 100ms、休眠 1s；非 big 且无窗口时休眠并
-   *  释放基线）。只读 offsetHeight（布局缓存读取），绝不写 DOM。 */
+   *  释放基线）。R19：纯诊断用途——当无任何订阅者（devMode 关闭且未打开诊断
+   *  面板，覆盖 100% 正常用户会话）时直接跳过，避免生产路径在大文档上每
+   *  100ms 在 rAF 内遍历 11,629 个块读取 offsetHeight 拖慢滚动帧。 */
   const walkBlocks = (now: number) => {
+    if (subscribers.size === 0) {
+      blockBase = null;
+      return;
+    }
     const windowActive = now < blockWindowUntil;
     const big = host.dataset.big !== undefined;
     if (!windowActive && !big) {
@@ -1504,6 +1510,12 @@ export function attachScrollWatch(host: HTMLElement): () => void {
           }
         }
       } else {
+        // R19 根修：滚动运动帧期间视口已移动，且同步补偿方（cvdeco-comp /
+        // mathpump-comp / premount-comp）已在同任务内补齐运动中的位移。
+        // 此前保留滚动前的旧 sentinel，停滚超过 COMP_WRITE_WINDOW_MS(250ms)
+        // 后会拿旧哨兵坐标重算并二次重复补偿（r19A1 实锤 +291px 二次误补）。
+        // 运动帧清空 sentinel，停滚后重选新鲜基线哨兵。
+        sentinel = null;
         compArmed = null;
       }
 

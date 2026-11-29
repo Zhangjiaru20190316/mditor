@@ -114,11 +114,11 @@ const SCROLL_RENDER_BUDGET_MS = 5;
 /** 滚动中方向性出队的前方带宽（px）：与 IO_MARGIN 同宽——IO 入队的本就是
  *  800px 余量带内的条目，静止补渲染时方向前方（即将滚到的一侧）优先。 */
 const FORWARD_BAND_PX = 800;
-/** R15 上向激活带（px）：上滚方向的预测激活/带内渲染扩到浏览器渲染窗
- *  （≈1250px）之外——公式要在块变现**之前**渲染完，变现即终高（与 cvMemory
- *  的终态化 pin 对齐）；渲染位移由渲染批同步补偿兜底，不再依赖
- *  「盒预留才敢画」的保守门。 */
-const UP_BAND_PX = 1800;
+/** R19 上向激活带（px）：解除 cvMemory ProseMirror DecorationSet 的 O(N×M)
+ *  200ms 阻塞后，rAF 不再饥饿，上向带得以对齐并稳定越过 WebView2 154 实测
+ *  ~2200px 渲染窗前沿（f13A2 变现位置 1941~2209px）——配合 cvMemory 跳过态
+ *  预绘与由近及远出队，公式在块变现前完成渲染，变现即终高 = pin。 */
+export const UP_BAND_PX = 2600;
 /** 滚动中每帧最多做多少次 getBoundingClientRect 判定：读阶段批量探测后
  *  统一进入写阶段（避免逐条读写交替触发布局抖动）。探测只针对 IO 余量带
  *  内的条目（带内数量有几何上界，与滚动历史无关），此上限仅作兜底——
@@ -192,6 +192,9 @@ type PendingRender = {
    *  子树滞后，预测条目激活时 ioVisible 仍为 false——几何归属判定交给
    *  classifyEntry 真判据：实际离带/离视口自动归 rest，无探测滥用）。 */
   probe?: boolean;
+  /** R19：所属顶层块引用（预测激活时携带；c-v 跳过态下内联 span 的 gBCR
+   *  可能为 0×0，但顶层块框位置准确，供泵帧做距离排序与过带清理）。 */
+  block?: Element | null;
   /** 有渲染态盒尺寸预留（元素级 WeakMap 或 R5 Fix-B 会话表）：上滚 band
    *  直绘的安全前提——锁盒占位已复刻真身行内布局，直绘零折行/行框变化
    *  （R6 Fix-B + R7 Fix-A 宽度维度）。 */
@@ -268,6 +271,8 @@ const pumpStats = {
   /** R16 fix-2b 观测：恢复落位带内激活入队的行内条数（与 wheel 驱动的
    *  proactiveActivated 口径分开——审查 P2-6）。 */
   restoreActivated: 0,
+  /** R19 观测：c-v 跳过态块内直接预绘的已缓存行内公式条数（零布局开销）。 */
+  skippedPrePainted: 0,
 };
 
 /** 泵统计快照（按需 O(队列长度)；探针轮询用，泵帧内不调用）。 */
@@ -293,6 +298,7 @@ export function getMathPumpStats(): {
   scrollDriven: number;
   restorePrioritized: number;
   restoreActivated: number;
+  skippedPrePainted: number;
 } {
   const now = performance.now();
   let live = 0;
@@ -455,62 +461,74 @@ export function msSinceUserInput(): number {
   return performance.now() - lastUserInputAt;
 }
 
-/** 视口分类（读阶段，每元素一次 rect）：2 视口内 / 1 滚动方向前方带内 /
- *  0 其余。视口判定用真实视口（无余量）——IO 的 800px 余量带负责提前入队，
- *  这里负责「用户此刻正看着的」。R17 fix-13：上滚带宽度升到 UP_BAND_PX
- *  （1800）——IO 激活（800px 余量）落进 800~1800 环的条目此前被判 rest
- *  留队，浏览器渲染窗（≈1250px）在泵轮到它们之前就把块变现（r17 终轮
- *  late 族 ±8-16 双跳的机制：变现源码态→泵渲染→二次移位）；与 R15 的
- *  「变现即终高」语义对齐（band 组渲染批已挂 mathpump-comp，命中直绘受
- *  SCROLL_HIT_PAINT_CAP 软上限约束）。下滚带维持 800：下方首渲只向下生
- *  长、不移视口内容。 */
-function classifyEntry(el: HTMLElement): 0 | 1 | 2 {
-  const r = el.getBoundingClientRect();
+/** R19：块框距离分类（读阶段，每条目一次 rect）。对 c-v 跳过态块内激活的
+ *  probe 条目优先读所属顶层块框（跳过态内联 span 的 gBCR 可能为 0×0，但顶层
+ *  块框坐标准确），返回 { cls, dist }：
+ *   - cls=2：真实视口内（无论上滚/下滚均最高优先级，修复 probe 在 scrollDir=-1
+ *     时被降为 band 的问题）；
+ *   - cls=1：滚动方向前方预测带内（含 stepMargin 余量）；dist 越小越靠近视口；
+ *   - cls=0：已离开视口与当前预测带（probe 条目自动清标回 rest，防陈旧条目
+ *     占满 MAX_RECT_PROBES_PER_FRAME=256 饿死新进带条目）。 */
+function classifyForPump(entry: PendingRender): { cls: 0 | 1 | 2; dist: number } {
   const vh = window.innerHeight;
-  if (r.top < vh && r.bottom > 0) return 2;
+  const target =
+    entry.probe && entry.block && entry.block.isConnected ? entry.block : entry.el;
+  const r = target.getBoundingClientRect();
+  if (r.top < vh && r.bottom > 0) return { cls: 2, dist: 0 };
   if (scrollDir === 1) {
-    return r.top >= vh && r.top < vh + FORWARD_BAND_PX ? 1 : 0;
+    const limit = vh + (entry.probe ? FORWARD_BAND_PX + stepMargin + 600 : FORWARD_BAND_PX);
+    if (r.top >= vh && r.top < limit) return { cls: 1, dist: r.top - vh };
+    return { cls: 0, dist: Infinity };
   }
   if (scrollDir === -1) {
-    return r.bottom <= 0 && r.bottom > -UP_BAND_PX ? 1 : 0;
+    const limit = entry.probe ? UP_BAND_PX + stepMargin + 600 : UP_BAND_PX;
+    if (r.bottom <= 0 && r.bottom > -limit) return { cls: 1, dist: -r.bottom };
+    return { cls: 0, dist: Infinity };
   }
-  return 0;
+  if (entry.probe) {
+    // 键盘滚动/初始无方向（scrollDir===0）：双侧近带保留在 band 组，不误清标
+    const downLim = vh + FORWARD_BAND_PX + stepMargin + 600;
+    const upLim = UP_BAND_PX + stepMargin + 600;
+    if (r.top >= vh && r.top < downLim) return { cls: 1, dist: r.top - vh };
+    if (r.bottom <= 0 && r.bottom > -upLim) return { cls: 1, dist: -r.bottom };
+  }
+  return { cls: 0, dist: Infinity };
 }
 
 /** 滚动中帧：视口内条目小额渲染（缓存命中直绘受单帧软上限），预算仍有
- *  富余时方向前方带内条目也顺带渲染（仅向下滚动，见头注释 R4-①），其余
- *  按方向优先级重排留队。探测仅针对 IO 余量带内的条目，已销毁的残留条目
- *  在探测前廉价丢弃。读阶段（rect 探测）与写阶段（innerHTML）分离，避免
- *  逐条读写交替触发布局抖动。 */
+ *  富余时方向前方带内条目也顺带渲染（上滚按距视口顶由近及远排序，消除远块
+ *  饿死近块导致的变现 nk=0 双跳），其余按方向优先级重排留队。读阶段与写阶段
+ *  分离，避免逐条读写交替触发布局抖动。 */
 function pumpScrollFrame(): void {
   pumpStats.scrollFrames++;
   const viewport: PendingRender[] = [];
-  const band: PendingRender[] = [];
+  const bandItems: { entry: PendingRender; dist: number }[] = [];
   const rest: PendingRender[] = [];
   let probes = 0;
   for (const entry of pendingRenders) {
     if (!entry.el.isConnected) continue; // 已销毁残留：出队丢弃
     if ((entry.probe || entry.ioVisible()) && probes < MAX_RECT_PROBES_PER_FRAME) {
       probes++;
-      // 预测激活条目跳过几何判定：c-v:auto 未布局块的 gBCR 是估算位置（偏
-      // 差可达 2k px 且朝远离视口方向偏——S-g 同源），classify 会把"即将进
-      // 视口"的条目错判 rest 拖到真实布局后才渲染（快滚真闪残余来源）。预
-      // 测激活本身已含"即将进入"语义，直接按最高优先级消费——渲染发生在
-      // 元素真实贴近视口之前（视口外完成）。R15：上滚方向预测条目归 band
-      // 组（原 R4-①「维持几何判定等静止」废除——渲染批已挂同步补偿，上
-      // 方带渲染放开）。
-      const cls = entry.probe ? (scrollDir === -1 ? 1 : 2) : classifyEntry(entry.el);
+      const { cls, dist } = classifyForPump(entry);
       if (cls === 2) {
         viewport.push(entry);
         continue;
       }
       if (cls === 1) {
-        band.push(entry);
+        bandItems.push({ entry, dist });
         continue;
       }
+      // R19：已离带的陈旧 probe 条目清标，避免长期占用 probes 预算。
+      if (entry.probe) entry.probe = false;
     }
     rest.push(entry);
   }
+  // R19：方向带按距视口沿由近及远排序（尤其是上滚：dist 0..1200 即将进入
+  // 渲染窗的块必须先于 dist 2400 远块渲染）。
+  if (bandItems.length > 1) {
+    bandItems.sort((a, b) => a.dist - b.dist);
+  }
+  const band: PendingRender[] = bandItems.map((x) => x.entry);
   const deferred: PendingRender[] = [];
   const t0 = performance.now();
   let hitPaints = 0;
@@ -731,47 +749,64 @@ export function prioritizeRestoreBandMath(): void {
         st.blocks[st.cursor - 1].getBoundingClientRect().bottom >= lo
       )
         st.cursor--;
+      // R19：按距视口距离由近及远收集再激活——此前升序遍历会把最远端
+      // （dist ~2400px）排到队首、近视口待变现块（dist 0..1200px）排到队尾。
+      const hostTop = hostRect.top;
+      const bandBlocks: { b: HTMLElement; dist: number }[] = [];
       for (let i = st.cursor; i < st.blocks.length; i++) {
         const b = st.blocks[i];
         const r = b.getBoundingClientRect();
         if (r.top >= hi) break;
         if (r.bottom <= lo) continue;
+        const dist =
+          r.bottom < hostTop ? hostTop - r.bottom : r.top > hostBottom ? r.top - hostBottom : 0;
+        bandBlocks.push({ b, dist });
+      }
+      if (bandBlocks.length > 1) bandBlocks.sort((a, b) => a.dist - b.dist);
+      for (const { b } of bandBlocks) {
         for (const el of b.querySelectorAll<HTMLElement>(
           ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
         )) {
           const fn = activateFns.get(el);
-          if (fn && fn("probe")) pumpStats.restoreActivated++; // 口径单列（审查 P2-6）
+          if (fn && fn("probe", b)) pumpStats.restoreActivated++; // 口径单列（审查 P2-6）
         }
       }
     }
-    // ② 带内 pending 重排到队首（静止路径 FIFO 随后数帧清完）。上沿与 ①
-    // 同口径（hostRect.bottom——审查 P2-5）。
+    // ② 带内 pending 重排到队首（按距视口距离升序——视口内与近上方块最先出队）。
     if (!pendingRenders.length) return;
     const bandLo = -UP_BAND_PX - 600;
     const bandHi = hostBottom + 600;
-    const head: PendingRender[] = [];
+    const headItems: { e: PendingRender; dist: number }[] = [];
     const tail: PendingRender[] = [];
     for (const e of pendingRenders) {
       if (!e.el.isConnected) continue; // 已销毁残留：顺手出队（泵同语义）
       let inBand = false;
+      let dist = Infinity;
       try {
-        const r = e.el.getBoundingClientRect();
+        const target = e.block && e.block.isConnected ? e.block : e.el;
+        const r = target.getBoundingClientRect();
         inBand = r.bottom > bandLo && r.top < bandHi;
+        if (inBand) {
+          dist = r.bottom < 0 ? -r.bottom : r.top > hostBottom ? r.top - hostBottom : 0;
+        }
       } catch {
         /* 读失败保留原序 */
       }
-      (inBand ? head : tail).push(e);
+      if (inBand) headItems.push({ e, dist });
+      else tail.push(e);
     }
-    if (!head.length) {
+    if (!headItems.length) {
       if (tail.length !== pendingRenders.length) {
         pendingRenders.length = 0;
         pendingRenders.push(...tail);
       }
       return;
     }
-    pumpStats.restorePrioritized += head.length;
+    if (headItems.length > 1) headItems.sort((a, b) => a.dist - b.dist);
+    pumpStats.restorePrioritized += headItems.length;
     pendingRenders.length = 0;
-    pendingRenders.push(...head, ...tail);
+    for (const h of headItems) pendingRenders.push(h.e);
+    for (const t of tail) pendingRenders.push(t);
     schedulePump();
   } catch {
     /* never throw */
@@ -796,8 +831,36 @@ export function prioritizeRestoreBandMath(): void {
 // 预算/上限/完整性零改动——只把"发现时机"从浏览器变现帧提前到滚动输入帧。
 
 /** 预测带内未渲染行内的激活句柄（nodeview 闭包 -> 模块可达；元素销毁随
- *  WeakMap 自动回收）。返回是否产生新入队（幂等：已渲染/已排队返回 false）。 */
-const activateFns = new WeakMap<HTMLElement, (mode?: "probe" | "now") => boolean>();
+ *  WeakMap 自动回收）。返回是否产生新入队/直绘（幂等：已渲染/已排队返回 false）。
+ *  R19 新增 "cached-now" 模式：专供 cvMemory 对 c-v 跳过态块内已命中 katexCache
+ *  的公式零布局开销直绘（不触发 KaTeX 冷算、不写布局、状态与 IO/demote 一致）。 */
+const activateFns = new WeakMap<
+  HTMLElement,
+  (mode?: "probe" | "now" | "cached-now", block?: Element | null) => boolean
+>();
+
+/** R19：对单个顶层块（通常处于 c-v:auto 跳过态、cvMemory 克隆量测刚刚填充完
+ *  katexCache）内所有未渲染且已命中缓存的行内公式立即落绘真身 HTML。
+ *  跳过态子树内修改 DOM 零布局开销、零视口位移，保证块进入渲染窗变现时公式
+ *  已处于 ready 终态（消灭变现 nk=0 源码态双跳）。返回实际预绘条数。 */
+export function paintCachedMathInBlock(blockEl: Element): number {
+  try {
+    if (!lazyEnabled) return 0;
+    let painted = 0;
+    for (const el of blockEl.querySelectorAll<HTMLElement>(
+      ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
+    )) {
+      const fn = activateFns.get(el);
+      if (fn && fn("cached-now", blockEl)) {
+        painted++;
+        pumpStats.skippedPrePainted++;
+      }
+    }
+    return painted;
+  } catch {
+    return 0;
+  }
+}
 
 interface SweepState {
   host: HTMLElement;
@@ -868,22 +931,47 @@ export function proactiveSweep(): number {
   )
     st.cursor--;
   let activated = 0;
-  for (let i = st.cursor; i < st.blocks.length; i++) {
-    const b = st.blocks[i];
-    const r = b.getBoundingClientRect();
-    if (r.top > hi) break;
-    if (r.bottom <= lo) continue;
-    if (!up && i <= st.aheadIdx) continue; // 下滚已处理过的新前沿游标
-    for (const el of b.querySelectorAll<HTMLElement>(
-      ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
-    )) {
-      const fn = activateFns.get(el);
-      if (fn && fn("probe")) {
-        activated++;
-        pumpStats.proactiveActivated++;
+  if (up) {
+    // R19：上滚预测带由近及远（从最靠近视口顶的块向远端降序激活），确保
+    // dist 0..1200 即将进入渲染窗的块排在队首，不被 dist 2600 远块饿死。
+    const hits: HTMLElement[] = [];
+    for (let i = st.cursor; i < st.blocks.length; i++) {
+      const b = st.blocks[i];
+      const r = b.getBoundingClientRect();
+      if (r.top > hi) break;
+      if (r.bottom <= lo) continue;
+      hits.push(b);
+    }
+    for (let j = hits.length - 1; j >= 0; j--) {
+      const b = hits[j];
+      for (const el of b.querySelectorAll<HTMLElement>(
+        ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
+      )) {
+        const fn = activateFns.get(el);
+        if (fn && fn("probe", b)) {
+          activated++;
+          pumpStats.proactiveActivated++;
+        }
       }
     }
-    if (!up && i > st.aheadIdx) st.aheadIdx = i;
+  } else {
+    for (let i = st.cursor; i < st.blocks.length; i++) {
+      const b = st.blocks[i];
+      const r = b.getBoundingClientRect();
+      if (r.top > hi) break;
+      if (r.bottom <= lo) continue;
+      if (i <= st.aheadIdx) continue; // 下滚已处理过的新前沿游标
+      for (const el of b.querySelectorAll<HTMLElement>(
+        ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
+      )) {
+        const fn = activateFns.get(el);
+        if (fn && fn("probe", b)) {
+          activated++;
+          pumpStats.proactiveActivated++;
+        }
+      }
+      if (i > st.aheadIdx) st.aheadIdx = i;
+    }
   }
   return activated;
 }
@@ -930,14 +1018,13 @@ function proactiveSweepSync(stepPx: number): void {
   // demote 的元素在视口反侧 0~2000px）回访第一步即跳入视口——revisit 场
   // 景 S2 残余实测此带深达一步以上，反方向同样按 jumpSpan 覆盖（对称扫描，
   // 幂等成本）。
+  // R19：同步微扫收窄至真正可能一步跳入视口的 jumpSpan（edge ± stepPx*2），
+  // 宽带（UP_BAND_PX / FORWARD_BAND_PX）全部交下一帧 rAF 的 proactiveSweep
+  // 处理——避免每次 wheel 事件内同步遍历 50-80 块执行 gBCR + querySelectorAll，
+  // 显著降低输入延迟，同时完整保留 R10 Fix-A' 跳落点同步直绘契约。
   const jumpSpan = stepPx * 2;
-  const jumpLo = edge - jumpSpan;
-  const jumpHi = edge + jumpSpan;
-  const far = up
-    ? edge - stepPx - UP_BAND_PX
-    : edge + stepPx + FORWARD_BAND_PX;
-  const lo = Math.min(jumpLo, far);
-  const hi = Math.max(jumpHi, far);
+  const lo = edge - jumpSpan;
+  const hi = edge + jumpSpan;
   // 两遍法：第一遍纯读（游标修正 + 定位收集，批内共享一次布局），第二遍
   // 统一激活（写）——读写交替会让每次写后的下一次 gBCR 重新强制布局。
   while (
@@ -950,20 +1037,16 @@ function proactiveSweepSync(stepPx: number): void {
     st.blocks[st.cursor - 1].getBoundingClientRect().bottom >= lo
   )
     st.cursor--;
-  const hits: { el: HTMLElement; inJump: boolean }[] = [];
+  const hits: { el: HTMLElement; block: HTMLElement }[] = [];
   for (let i = st.cursor; i < st.blocks.length; i++) {
     const b = st.blocks[i];
     const r = b.getBoundingClientRect();
     if (r.top > hi) break;
     if (r.bottom <= lo) continue;
-    const inJump = r.bottom > jumpLo && r.top < jumpHi;
-    // 不受 aheadIdx 前沿限制：rAF sweep（步后新位置视角）已推进的前沿会让
-    // 下一步 sync sweep（步前同位置）整带 continue——jump 组块被跳过即真闪
-    //（幂等激活 + 插队消费要求 jump 组每步必检）。
     for (const el of b.querySelectorAll<HTMLElement>(
       ".mditor-math-inline-lazy:not(.mditor-math-inline-ready)"
     )) {
-      hits.push({ el, inJump });
+      hits.push({ el, block: b });
     }
     if (!up && i > st.aheadIdx) st.aheadIdx = i;
   }
@@ -971,12 +1054,12 @@ function proactiveSweepSync(stepPx: number): void {
   for (const hit of hits) {
     const fn = activateFns.get(hit.el);
     if (!fn) continue;
-    if (hit.inJump && syncN < JUMP_SYNC_CAP) {
-      if (fn("now")) {
+    if (syncN < JUMP_SYNC_CAP) {
+      if (fn("now", hit.block)) {
         syncN++;
         pumpStats.proactiveActivated++;
       }
-    } else if (fn("probe")) {
+    } else if (fn("probe", hit.block)) {
       pumpStats.proactiveActivated++;
     }
   }
@@ -1147,14 +1230,32 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
    *  （早前 probe 激活、泵帧因几何带外归 rest）在 jump 组命中时插队消费：
    *  从队列摘除立即 run——等价泵帧 cls=2 直绘路径，避免"入队早、渲染晚于
    *  步进瞬跳"的窗口（快滚真闪残余的来源）。 */
-  const activate = (mode?: "probe" | "now"): boolean => {
+  const activate = (
+    mode?: "probe" | "now" | "cached-now",
+    block?: Element | null
+  ): boolean => {
     if (rendered) return false;
+    // R19 "cached-now"：专供 cvMemory 跳过态块内预绘——仅当 katexCache 已命中
+    // 时直接落绘（零 KaTeX 计算；跳过态块内修改 DOM 零布局开销），若已在队列
+    // 中则一并摘除，保持 rendered/queued 状态一致。
+    if (mode === "cached-now") {
+      if (peekCached(current, false) === undefined) return false;
+      if (queued && liveEntry) {
+        const idx = pendingRenders.indexOf(liveEntry);
+        if (idx >= 0) pendingRenders.splice(idx, 1);
+        queued = false;
+        liveEntry = null;
+      }
+      render();
+      return rendered;
+    }
     const syncOk = (): boolean =>
       !!peekCached(current, false) &&
       (scrollDir !== -1 ||
         renderedBoxes.has(dom) ||
         inlineBoxFor(current) !== undefined);
     if (queued && liveEntry) {
+      if (block && !liveEntry.block) liveEntry.block = block;
       if (mode === "now" && syncOk()) {
         const idx = pendingRenders.indexOf(liveEntry);
         if (idx >= 0) pendingRenders.splice(idx, 1);
@@ -1171,6 +1272,7 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
       ioVisible: () => ioVisible,
       isCached: () => peekCached(current, false) !== undefined,
       probe: mode != null,
+      block: block ?? null,
       run: () => {
         queued = false;
         liveEntry = null;

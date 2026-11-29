@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "vitest";
-import { Schema, Node as PMNode, Slice } from "@milkdown/prose/model";
+import { Schema, Node as PMNode } from "@milkdown/prose/model";
 import { EditorState } from "@milkdown/prose/state";
 import {
   CV_STORE_CAP,
@@ -120,12 +120,13 @@ describe("nextChunkSize（P0-2 批大小自适应：预算内提效、超预算�
 });
 
 /* -------------------------------------------------------------------------- */
-/* 插件 apply 语义（增量映射）：大文档打字性能回归网                            */
+/* R19 零 DecorationSet 契约：彻底消除 prosemirror-view O(N×M) forChild 阻塞    */
 /*                                                                            */
-/* 1MB/1.16 万块实测（2026-08-28）：docChanged 上整树 buildDecos 会让            */
-/* prosemirror-view 对每个键事务做全树装饰对账（~500ms/键，打字剖面 50%）。      */
-/* apply 必须走 DecorationSet.map（O(变更)）；整树重建只允许发生在 meta 事务      */
-/* （learned/prewarm）。下面的用例锚定这两个语义。                              */
+/* R19 归因实锤：将 11,629 个顶层块 Decoration.node 放入 ProseMirror 根        */
+/* DecorationSet.local 后，prosemirror-view 在每次 dispatch 都会对全树跑       */
+/* N×M 线性扫描（150-575ms 长任务，滚动跌至 3-6 FPS）。R19 改为暂停            */
+/* domObserver 直写内联 contain-intrinsic-size（DOM 契约见 cvMemory.r19.test） */
+/* ——本组锚定插件不再挂 props.decorations、不随事务重建装饰集。                  */
 /* -------------------------------------------------------------------------- */
 
 const pluginSchema = new Schema({
@@ -140,103 +141,39 @@ const pluginSchema = new Schema({
 function stateWithDocs(paragraphTexts: string[]) {
   const doc = PMNode.fromJSON(pluginSchema, {
     type: "doc",
-    content: paragraphTexts.map((t) => ({ type: "paragraph", content: t ? [{ type: "text", text: t }] : [] })),
+    content: paragraphTexts.map((t) => ({
+      type: "paragraph",
+      content: t ? [{ type: "text", text: t }] : [],
+    })),
   });
-  // 每块预置已知高度 → init 的 buildDecos 会给全部块发装饰
   doc.forEach((node, _offset, i) => {
     noteCvSize(cvHash(node.type.name, node.textContent), 800, 100 + i);
   });
   return EditorState.create({ doc, plugins: [createCvIntrinsicPlugin()] });
 }
 
-/** 插件当前装饰覆盖的顶层块索引集合（from 位置 = 块起点）。 */
-function decoratedBlockStarts(state: EditorState): number[] {
-  const set = cvIntrinsicKey.getState(state);
-  if (set == null) throw new Error("插件状态缺失（decoration set 未初始化）");
-  const starts: number[] = [];
-  let pos = 0;
-  state.doc.forEach((node) => {
-    const found = set.find(pos, pos + node.nodeSize).filter((d) => d.from === pos);
-    if (found.length > 0) starts.push(pos);
-    pos += node.nodeSize;
-  });
-  return starts;
-}
-
-describe("cvIntrinsic 插件 apply：docChanged 走增量映射（性能回归网）", () => {
-  it("init：已知高度的块全部拿到装饰", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    expect(decoratedBlockStarts(st)).toEqual([0, 3, 6]);
+describe("cvIntrinsic 插件（R19 零 DecorationSet 契约）", () => {
+  it("不再注册 props.decorations（零 ProseMirror DecorationSet 对账开销）", () => {
+    const plugin = createCvIntrinsicPlugin();
+    expect(plugin.props.decorations).toBeUndefined();
   });
 
-  it("编辑他块：装饰集增量映射而非整树重建——全部装饰保留且位置随映射移动", () => {
+  it("插件 state 保持空稳态：初始化、编辑、纯选区事务均不分配 DecorationSet", () => {
     const st = stateWithDocs(["甲", "乙", "丙"]);
-    // 在第 1 块末尾插入两个字（块 1 内容变化，其新 hash 不在高度表）
-    const tr = st.tr.insertText("新增", st.doc.content.child(0).content.size + 1);
-    const next = st.apply(tr);
-    // map 语义：三块装饰全在（重建语义会丢掉内容已变的第 1 块）
-    // 第 1 块 nodeSize 2→4，第 2/3 块起点 3→5、6→8 随映射移动
-    expect(decoratedBlockStarts(next)).toEqual([0, 5, 8]);
+    expect(cvIntrinsicKey.getState(st)).toBeNull();
+    const edited = st.apply(st.tr.insertText("新增", st.doc.content.child(0).content.size + 1));
+    expect(cvIntrinsicKey.getState(edited)).toBeNull();
+    const selOnly = edited.apply(edited.tr.setSelection(edited.selection));
+    expect(cvIntrinsicKey.getState(selOnly)).toBeNull();
   });
 
-  it("learned meta：整树重建（拾起新 hash / 丢弃失效装饰的既有语义不变）", () => {
+  it("跨 EditorState 重建后会话级内容寻址高度表（store）保持存活", () => {
     const st = stateWithDocs(["甲", "乙", "丙"]);
-    const tr = st.tr.insertText("新增", st.doc.content.child(0).content.size + 1);
-    const edited = st.apply(tr);
-    // 视口学习量到了新高度（模拟 noteCvSize 学到块 1 新内容的高度）
-    const n1 = edited.doc.content.child(0);
-    noteCvSize(cvHash(n1.type.name, n1.textContent), 800, 200);
-    const rebuilt = edited.apply(edited.tr.setMeta(cvIntrinsicKey, { type: "learned" }));
-    expect(decoratedBlockStarts(rebuilt)).toEqual([0, 5, 8]);
-  });
-
-  it("learned meta 在未学到新高度时丢掉内容已变块的旧装饰（重建语义）", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    const tr = st.tr.insertText("新增", st.doc.content.child(0).content.size + 1);
-    const edited = st.apply(tr);
-    // 不学习新高度，直接整树重建：块 1 的新 hash 查无尺寸 → 无装饰
-    const rebuilt = edited.apply(edited.tr.setMeta(cvIntrinsicKey, { type: "learned" }));
-    expect(decoratedBlockStarts(rebuilt)).toEqual([5, 8]);
-  });
-
-  it("非文档事务（纯选区）不动装饰集（同一引用）", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    const next = st.apply(st.tr.setSelection(st.selection));
-    expect(cvIntrinsicKey.getState(next)).toBe(cvIntrinsicKey.getState(st));
-  });
-
-  it("R2 分片重建：多片 rebuild-slice + rebuild-end 的终态 == learned 整树重建", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    const tr = st.tr.insertText("新增", st.doc.content.child(0).content.size + 1);
-    const edited = st.apply(tr);
-    const n1 = edited.doc.content.child(0);
-    noteCvSize(cvHash(n1.type.name, n1.textContent), 800, 200);
-    const full = edited.apply(edited.tr.setMeta(cvIntrinsicKey, { type: "learned" }));
-
-    // 分片路径：两片各盖一部分（片内块位置按 doc 计）
-    const doc = edited.doc;
-    const p0 = 0;
-    const b1 = doc.child(0).nodeSize;
-    const end = doc.content.size;
-    let sliced = edited;
-    sliced = sliced.apply(
-      sliced.tr.setMeta(cvIntrinsicKey, { type: "rebuild-slice", from: p0, to: b1 })
-    );
-    sliced = sliced.apply(
-      sliced.tr.setMeta(cvIntrinsicKey, { type: "rebuild-slice", from: b1, to: end })
-    );
-    sliced = sliced.apply(sliced.tr.setMeta(cvIntrinsicKey, { type: "rebuild-end" }));
-    expect(decoratedBlockStarts(sliced)).toEqual(decoratedBlockStarts(full));
-    // 装饰样式逐块等价（contain-intrinsic-size 串）
-    const styleOf = (state: EditorState) => {
-      const set = cvIntrinsicKey.getState(state) as unknown as { find: (a: number, b: number) => { spec: { attrs?: { style?: string } } }[] };
-      return decoratedBlockStarts(state).map((start) => {
-        const nodeEnd = start + 2;
-        const d = set.find(start, nodeEnd)[0];
-        return d?.spec.attrs?.style ?? null;
-      });
-    };
-    expect(styleOf(sliced)).toEqual(styleOf(full));
+    const rebuilt = EditorState.create({ doc: st.doc, plugins: [createCvIntrinsicPlugin()] });
+    expect(cvIntrinsicKey.getState(rebuilt)).toBeNull();
+    st.doc.forEach((node, _offset, i) => {
+      expect(cvSizeFor(cvHash(node.type.name, node.textContent))).toEqual({ w: 800, h: 100 + i });
+    });
   });
 });
 
@@ -252,34 +189,6 @@ describe("prewarmShouldYield（G6 预热让路判定）", () => {
     expect(prewarmShouldYield(1000, 60_000)).toBe(false);
     // lastUserScrollAt 在未来（异常时钟）→ 放行，不无限让出
     expect(prewarmShouldYield(2000, 1000)).toBe(false);
-  });
-});
-
-describe("R5 整批替换的装饰存活（切标签/程序化全文写回路径）", () => {
-  it("R5 Fix-A：tr.replace 全文替换后装饰按内容寻址重放（不再回落 3em）", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    const fresh = st.doc; // 同内容同结构（新实例由 slice 重建）
-    const tr = st.tr.replace(0, st.doc.content.size, new Slice(fresh.content, 0, 0));
-    const next = st.apply(tr);
-    // Fix-A：整批替换 → buildDecos 从高度表重放，三块装饰全在
-    expect(decoratedBlockStarts(next)).toEqual([0, 3, 6]);
-  });
-
-  it("R5 Fix-A 判定收窄：小块替换（<50% 文档）仍走增量映射语义", () => {
-    const st = stateWithDocs(["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛"]);
-    // 只替换第 1 块（单步但覆盖极小）——非整批，走 map 路径
-    const oneBlock = st.doc.content.child(0);
-    const tr = st.tr.replace(0, oneBlock.nodeSize, new Slice(st.doc.content.child(1).content, 0, 0));
-    const next = st.apply(tr);
-    // map 语义：其余块装饰随映射保留（起点移动）
-    const starts = decoratedBlockStarts(next);
-    expect(starts.length).toBeGreaterThanOrEqual(6);
-  });
-
-  it("EditorState.create 重建（载入路径）：init 从高度表重放，装饰在场", () => {
-    const st = stateWithDocs(["甲", "乙", "丙"]);
-    const rebuilt = EditorState.create({ doc: st.doc, plugins: [createCvIntrinsicPlugin()] });
-    expect(decoratedBlockStarts(rebuilt)).toEqual([0, 3, 6]);
   });
 });
 

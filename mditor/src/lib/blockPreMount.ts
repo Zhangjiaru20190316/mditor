@@ -91,6 +91,7 @@
 // __codeBlockPreMount 注册块。
 
 import { noteScrollWrite, scrollCount } from "./scrollDebug";
+import { hasCodeBlockReserve, isCvSkipped, refreshCvPinForBlock } from "./cvMemory";
 
 /** 原型配置（window.__blockPreMountCfg；字段缺省回退默认）。 */
 interface BlockPreMountCfg {
@@ -142,6 +143,9 @@ interface BlockPreMountStats {
   /** R13：跳落点例外（大位移 → 落点视口内冷块同帧挂）触发帧数与挂载数。 */
   landingRenders: number;
   landingMounted: number;
+  /** R20：挂载后高度定型跟踪——ResizeObserver 报出的高度变化次数与其中视口上方块的同帧补偿次数。 */
+  settleResizes: number;
+  settleComps: number;
 }
 
 const stats: BlockPreMountStats = {
@@ -160,11 +164,16 @@ const stats: BlockPreMountStats = {
   idleMounted: 0,
   landingRenders: 0,
   landingMounted: 0,
+  settleResizes: 0,
+  settleComps: 0,
 };
 
-/** 单块首挂补偿限幅：正常块级公式高度差实测 ≤~100px，超限只可能是几何
- *  异常（c-v 重估/重建毛刺），照搬会放大成视口大跳——放弃并留给 anchor-comp。 */
-const PREMOUNT_COMP_MAX = 400;
+/** 单块首挂补偿限幅（px）。R20：400 → 2400。此前按「正常块级公式高度差 ≤~100px」
+ *  定 400，但冷块首挂（高度表里没有它的高度）的差值 = 挂载高 − 占位自然高，
+ *  多行 aligned/cases 公式轻松五六百 px；一超限就裸奔给 anchor-comp（运动帧不补、
+ *  停滚后两帧确认才补 = 上滚中先跳后弹）。真几何异常另有两道闸：块顶文档坐标
+ *  漂移 >2px 即放弃、补偿越滚动边界即放弃。 */
+const PREMOUNT_COMP_MAX = 2400;
 
 /** 跳落点判定门槛（px）：单次 scroll 位移 ≥ max(此值, 半视口高) 视为跳转
  *  （PgDn ≈ 0.9 视口、End/目录跳转/恢复首写为大位移；拖拽步进与平滑滚动
@@ -194,6 +203,27 @@ let idleRaf: number | null = null;
 let idleDelayMs = IDLE_POLL_MIN_MS;
 /** 跳落点例外的 rAF 句柄。 */
 let landingRaf: number | null = null;
+/** R19：代码块节点缓存——避免每次滚动 rAF 在 20 万节点 DOM 上全树 querySelectorAll。 */
+let codeBlockCache: { pm: Element; childCount: number; at: number; list: Element[] } | null = null;
+const CODE_BLOCK_CACHE_TTL_MS = 2000;
+
+function getCodeBlocks(host: HTMLElement): Iterable<Element> {
+  const pm = host.querySelector(".ProseMirror");
+  if (!pm) return document.querySelectorAll(".milkdown-code-block");
+  const now = performance.now();
+  if (
+    codeBlockCache &&
+    codeBlockCache.pm === pm &&
+    codeBlockCache.pm.isConnected &&
+    codeBlockCache.childCount === pm.childElementCount &&
+    now - codeBlockCache.at < CODE_BLOCK_CACHE_TTL_MS
+  ) {
+    return codeBlockCache.list;
+  }
+  const list = Array.from(pm.querySelectorAll(".milkdown-code-block"));
+  codeBlockCache = { pm, childCount: pm.childElementCount, at: now, list };
+  return list;
+}
 
 function readCfg(): BlockPreMountCfg {
   try {
@@ -393,7 +423,8 @@ function mountInRange(
   const t0 = performance.now();
   let mounted = 0;
   let capped = false;
-  for (const el of document.querySelectorAll(".milkdown-code-block")) {
+  for (const el of getCodeBlocks(host)) {
+    if (!el.isConnected) continue;
     if (mounted >= opts.maxN) {
       capped = true;
       break;
@@ -402,7 +433,17 @@ function mountInRange(
       capped = true;
       break;
     }
-    if (!isPlaceholder(el)) continue;
+    if (!isPlaceholder(el)) {
+      // R20：组件自身 IO 路径挂载的块不经过下面的挂载钩子——替它收尾 cvMemory 的
+      // 高度预留。先挂定型跟踪再撤（refresh 内撤）：预留若已偏大，撤掉会改高度，
+      // 视口上方块由 RO 在本帧 paint 前补写 scrollTop。c-v 跳过态的块留到变现
+      // 再收（refresh 对跳过态本来就是空操作，每帧重挂观察只会白续计时）。
+      if (hasCodeBlockReserve(el) && !isCvSkipped(el)) {
+        watchMountedBlock(el as HTMLElement);
+        refreshCvPinForBlock(el as HTMLElement);
+      }
+      continue;
+    }
     const r = el.getBoundingClientRect();
     // 零矩形 = 无布局信息（display:none 子树）：跳过（sv 模式常驻实例的
     // 隐藏块；正常占位块即使 c-v 跳过布局也有估算框）。
@@ -429,13 +470,128 @@ function mountInRange(
     if (coldAbove) {
       // 微任务段：语言包缓存命中时补丁侧 updateLanguage 的 reconfigure
       // 在微任务完成（KaTeX 预览高度定型），补偿与高度变化同在 paint 前
-      // 提交——零帧可见窗口。
+      // 提交——零帧可见窗口。R20：先刷高度表（内含撤高度预留——预留偏大时
+      // 撤掉会改高度）再补偿，差值才覆盖全部变化；最后开定型跟踪。
       queueMicrotask(() => {
+        refreshCvPinForBlock(el as HTMLElement);
         compensateUpMount(host, el, top0, h0);
+        watchMountedBlock(el as HTMLElement);
+      });
+    } else {
+      queueMicrotask(() => {
+        refreshCvPinForBlock(el as HTMLElement);
+        watchMountedBlock(el as HTMLElement);
       });
     }
   }
   return { count: mounted, capped };
+}
+
+// ---- R20：挂载后高度定型跟踪 ------------------------------------------------
+//
+// 块级公式的 KaTeX 预览在语言包/预览组件就绪后才出现：首挂拿到的是中间态高度
+// （271KB 档真实滚轮实测：占位 250 → 定型 350.7px，出现在滚动途中，把下方内容
+// 推开 101px）。中间态还会被 refreshCvPinForBlock 记进高度表——下次切回/重挂按
+// 偏小的高度预留，预览一出现再推一次。共享 ResizeObserver 跟踪每个挂载块直到
+// 高度连续 MOUNT_SETTLE_QUIET_MS 不变（上限 MOUNT_SETTLE_MAX_MS）：高度一变就
+// 刷新高度表；块整体在视口顶上方时同步补写 scrollTop——RO 回调在本帧 paint 前
+// 执行，零帧可见窗口（与 premount-comp 同款纪律）。
+
+const MOUNT_SETTLE_QUIET_MS = 800;
+const MOUNT_SETTLE_MAX_MS = 4000;
+let settleObs: ResizeObserver | null = null;
+interface SettleWatch {
+  h: number;
+  timer: number;
+}
+const settleWatches = new WeakMap<HTMLElement, SettleWatch>();
+
+/** 把定时收尾推迟到 `ms` 后（每次高度变化都续期）。 */
+function armSettleTimer(el: HTMLElement, w: SettleWatch, ms: number): void {
+  window.clearTimeout(w.timer);
+  w.timer = window.setTimeout(() => unwatchMountedBlock(el), ms);
+}
+
+function unwatchMountedBlock(el: HTMLElement): void {
+  const w = settleWatches.get(el);
+  if (!w) return;
+  window.clearTimeout(w.timer);
+  settleWatches.delete(el);
+  try {
+    settleObs?.unobserve(el);
+  } catch {
+    /* never throw */
+  }
+}
+
+/** RO 回调：高度变了 → 刷新高度表；块整体在视口顶上方 → 同帧补写 scrollTop。 */
+function onSettleResize(el: HTMLElement): void {
+  const w = settleWatches.get(el);
+  if (!w) return;
+  if (!el.isConnected) {
+    unwatchMountedBlock(el);
+    return;
+  }
+  const r = el.getBoundingClientRect();
+  const dh = r.height - w.h;
+  if (Math.abs(dh) <= 1) return;
+  // 只有真实变化才起「静默收尾」计时：observe() 后的首次通知不能把 4s 观察窗
+  // 缩成 800ms（语言包加载慢时预览迟到会被漏掉）。
+  armSettleTimer(el, w, MOUNT_SETTLE_QUIET_MS);
+  w.h = r.height;
+  stats.settleResizes++;
+  // c-v 跳过态的块：盒子尺寸来自 contain-intrinsic-size，不是内容。改 pin 会让
+  // RO 报「尺寸变化」，但那次位移 cvdeco-comp 已在落 pin 的同一任务里补过——这里
+  // 再补就是双写（R20 真值探针实锤：+480 的 pin 落地被补成 +480/+479.4 两笔，
+  // 整屏 −479px 跳变）。只更新基线，观察窗保持全长。
+  if (isCvSkipped(el)) {
+    armSettleTimer(el, w, MOUNT_SETTLE_MAX_MS);
+    return;
+  }
+  // 已有重校验链（processUpPending）在盯这个块：它每帧比差并补偿，这里只跟高度，
+  // 否则同一次挂载生长被两边各补一次（R20 真值探针实锤：+89.2/+89.2 双写，
+  // 第二笔落空成整屏 −89px 跳变）。重校验链只管「上方冷块首挂」且仅 6 帧——
+  // 其余情形（IO 路径挂载、曾挂载块重挂、预览迟到超 6 帧）由本观察兜底补偿。
+  if (upCompPending.some((x) => x.el === el)) {
+    refreshCvPinForBlock(el);
+    return;
+  }
+  try {
+    const host = findHost();
+    if (host && host.dataset.smoothJump === undefined) {
+      const hr = host.getBoundingClientRect();
+      if (r.bottom <= hr.top) {
+        const target = host.scrollTop + dh;
+        if (target >= 0 && target <= host.scrollHeight - host.clientHeight) {
+          writeCompScroll(host, target);
+          stats.settleComps++;
+        }
+      }
+    }
+  } catch {
+    /* 补偿失败交 anchor-comp 兜底 */
+  }
+  refreshCvPinForBlock(el);
+}
+
+/** 挂载后开始跟踪（幂等：重挂续期）。 */
+function watchMountedBlock(el: HTMLElement): void {
+  try {
+    if (typeof ResizeObserver === "undefined") return;
+    if (!el.isConnected) return;
+    if (!settleObs) settleObs = new ResizeObserver((entries) => {
+      for (const entry of entries) onSettleResize(entry.target as HTMLElement);
+    });
+    let w = settleWatches.get(el);
+    if (!w) {
+      w = { h: el.getBoundingClientRect().height, timer: 0 };
+      settleWatches.set(el, w);
+      settleObs.observe(el);
+    }
+    armSettleTimer(el, w, MOUNT_SETTLE_MAX_MS);
+  } catch {
+    /* never throw */
+  }
 }
 
 function sweep(): void {
@@ -640,6 +796,7 @@ function processUpPending(host: HTMLElement): void {
       continue;
     }
     writeCompScroll(host, target);
+    refreshCvPinForBlock(p.el as HTMLElement);
     p.expectedH = r.height;
     p.tries = 0;
   }
@@ -661,6 +818,7 @@ export function setBlockPreMountEnabled(v: boolean): void {
   } else {
     lastScrollTop = null;
     pendingSelfWrite = null;
+    codeBlockCache = null;
     if (idleTimer != null) {
       window.clearTimeout(idleTimer);
       idleTimer = null;
@@ -685,6 +843,7 @@ export function __resetBlockPreMountForTest(): void {
   scrollDir = 0;
   lastScrollTop = null;
   pendingSelfWrite = null;
+  codeBlockCache = null;
   if (idleTimer != null) {
     window.clearTimeout(idleTimer);
     idleTimer = null;
@@ -699,6 +858,16 @@ export function __resetBlockPreMountForTest(): void {
     landingRaf = null;
   }
   upCompPending.length = 0;
+  stats.settleResizes = 0;
+  stats.settleComps = 0;
+  // 共享 RO 是模块级单例：测试逐例替换全局 ResizeObserver，旧实例会把新用例的
+  // observe 收进自己名下（新用例的假回调永不触发 → 「不补偿」类断言空过）。
+  try {
+    settleObs?.disconnect();
+  } catch {
+    /* never throw */
+  }
+  settleObs = null;
   stats.sweeps = 0;
   stats.triggered = 0;
   stats.mounted = 0;

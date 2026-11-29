@@ -254,7 +254,7 @@ describe("blockPreMount（默认开）", () => {
     host.scrollTop = 5000;
     (window as unknown as Record<string, unknown>).__codeBlockPreMount = (el: Element) => {
       el.removeChild((el as HTMLElement).firstChild!);
-      stubRect(el as HTMLElement, -500, 70 + 800); // 差 +800 > 400 上限
+      stubRect(el as HTMLElement, -500, 70 + 2800); // 差 +2800 > 2400 上限（R20：400 → 2400）
       return true;
     };
     (window as unknown as Record<string, unknown>).__blockPreMountCfg = { on: true, bandPx: 800, perFrame: 4 };
