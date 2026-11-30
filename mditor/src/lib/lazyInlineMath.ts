@@ -328,10 +328,30 @@ export function attachMathPumpStatsGlobal(): void {
   }
 }
 
+// ---- R21：demote 波次合批（读/写分离）----------------------------------------
+// 每个公式各自 setTimeout 降级：离开 IO 带的公式在滚轮串间隙（>400ms 无输入）集中
+// 到期，逐个执行时「读盒尺寸 → 写占位 → 下一个读盒尺寸」，每次读都触发一次强制布局。
+// LoAF 实锤（perf/results/r21-phase1-attribution.md）：271KB 档 20 次 demote 合计
+// 261ms（单次 52.5ms）、强制布局 21.8ms/条，造成 39~73ms 的掉帧；1MB 档 66ms/12 条。
+// 合批：各自到期的降级先进共享队列，由一个 0 延时定时器统一执行——先把全部盒尺寸
+// 读完（一次强制布局），再统一写占位。只涉及带外元素，晚不到一帧；执行时若用户
+// 又在滚动，整批顺延一个 DEMOTE_DELAY（与单条的静止门语义一致）。DEMOTE_DELAY 不变。
+interface DemoteJob {
+  measure: () => void;
+  apply: () => void;
+}
+const demoteQueue: DemoteJob[] = [];
+let demoteFlushTimer: number | null = null;
+
 /** 仅供测试：重置渲染泵共享态（队列/输入时间戳/帧调度位/滚动方向/统计）。 */
 export function __resetRenderPumpForTest(): void {
   pendingRenders.length = 0;
   pumpScheduled = false;
+  demoteQueue.length = 0;
+  if (demoteFlushTimer != null) {
+    window.clearTimeout(demoteFlushTimer);
+    demoteFlushTimer = null;
+  }
   lastUserInputAt = -Infinity;
   scrollDir = 0;
   lastTouchY = null;
@@ -451,6 +471,44 @@ function hookUserInputOnce(): void {
 
 function scrollQuiet(now: number): boolean {
   return now - lastUserInputAt >= SCROLL_QUIET_MS;
+}
+
+/** R21：统一执行到期的降级——读阶段（全部盒尺寸）与写阶段（全部占位）分离。 */
+function flushDemotes(): void {
+  demoteFlushTimer = null;
+  // 排队后用户又开始滚动：整批顺延（对齐单条 demote 的静止门）。
+  if (!scrollQuiet(performance.now())) {
+    demoteFlushTimer = window.setTimeout(flushDemotes, DEMOTE_DELAY);
+    return;
+  }
+  const jobs = demoteQueue.splice(0, demoteQueue.length);
+  // 读阶段：此前没有 DOM 写 → 至多一次强制布局。
+  span("pump.demote.read", () => {
+    for (const j of jobs) {
+      try {
+        j.measure();
+      } catch {
+        /* 单条失败跳过 */
+      }
+    }
+  });
+  // 写阶段：统一落占位，写后不再读布局。
+  span("pump.demote.write", () => {
+    for (const j of jobs) {
+      try {
+        j.apply();
+      } catch {
+        /* 单条失败跳过 */
+      }
+    }
+  });
+}
+
+/** R21：到期的降级进共享队列，由一个 0 延时定时器统一执行。 */
+function enqueueDemote(job: DemoteJob): void {
+  demoteQueue.push(job);
+  if (demoteFlushTimer != null) return;
+  demoteFlushTimer = window.setTimeout(flushDemotes, 0);
 }
 
 /** 距最近一次用户输入（wheel/touchmove/keydown）的毫秒数；从未有过输入
@@ -1214,19 +1272,35 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
     }
   };
 
-  const demote = () => {
-    if (!rendered) return;
+  /** R21：降级拆成「量」（读阶段）与「落」（写阶段），由共享队列合批执行（见
+   *  flushDemotes）。两段之间不改 rendered 状态：量后回带/被改写/销毁则不落。 */
+  let demoteBox: InlineBox | null = null;
+  let demoteSrc = "";
+  let disposed = false;
+
+  const demoteMeasure = (): void => {
+    if (disposed || !rendered) return;
     // R6 Fix-A 双保险：仍在 IO 余量带内不降级——demote 顺延链可能在元素
     // 回带后才到期，带内（尤其视口内）降级会让 IO 因状态无变化不再回调、
     // 无人再入队，形成永久源码占位（漏渲染，M-d'）。
     if (ioVisible) return;
-    rendered = false;
     // 降级前记录渲染态盒尺寸：锁盒复刻真身行内布局（宽+高），回滚重渲染
     // 前折行/行框零变化（R7 Fix-A；此前只记高度的 minHeight 预留锁不住
     // 水平宽度，demote 潮批量折行位移是停滚自漂移的主源）。
     const r = dom.getBoundingClientRect();
-    renderedBoxes.set(dom, { w: r.width, h: r.height });
-    noteInlineBox(current, r.width, r.height);
+    demoteBox = { w: r.width, h: r.height };
+    demoteSrc = current;
+  };
+
+  const demoteApply = (): void => {
+    const box = demoteBox;
+    demoteBox = null;
+    if (disposed || !box || !rendered) return;
+    if (ioVisible) return; // 量后回带（R6 Fix-A 双保险）
+    if (demoteSrc !== current) return; // 量后公式被改写（update 已重置状态）
+    rendered = false;
+    renderedBoxes.set(dom, box);
+    noteInlineBox(demoteSrc, box.w, box.h);
     paintPlaceholder();
     // R6 Fix-C：降级后校准 IO 状态记录。unobserve+observe 重置观察，下一次
     // 交叉计算必按元素当前真实位置派发一次回调——兜底 IO 状态记录与实际
@@ -1240,6 +1314,8 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
       /* IO 异常不阻断降级（占位已落） */
     }
   };
+
+  const queueDemote = (): void => enqueueDemote({ measure: demoteMeasure, apply: demoteApply });
 
   /** 进带激活（IO 回调与 R10 Fix-A 预测扫描共用；幂等，返回是否新入队）。
    *  mode="now"：同步直绘——仅缓存命中且满足上滚零高度变化安全条件（盒
@@ -1340,11 +1416,11 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
         if (!scrollQuiet(performance.now())) {
           demoteTimer = window.setTimeout(() => {
             demoteTimer = null;
-            span("pump.demote", demote); // R21 观测补点
+            queueDemote(); // R21：进共享队列合批执行
           }, DEMOTE_DELAY);
           return;
         }
-        span("pump.demote", demote); // R21 观测补点
+        queueDemote(); // R21：进共享队列合批执行
       }, DEMOTE_DELAY);
     }
   });
@@ -1382,6 +1458,7 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
       return true;
     },
     destroy() {
+      disposed = true; // R21：共享队列里尚未执行的降级作废
       if (demoteTimer != null) window.clearTimeout(demoteTimer);
       sharedIO?.unobserve(dom);
       callbacks.delete(dom);
