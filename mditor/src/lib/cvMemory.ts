@@ -1578,9 +1578,15 @@ function scheduleWarmPinRetry(): void {
   }, WARM_RETRY_MS);
 }
 
-/** 对处于视口上方 c-v 跳过态的块执行一次性缓存公式预绘（零布局、零冷算）。 */
+/** 对处于视口上方 c-v 跳过态的块执行一次性缓存公式预绘（零布局、零冷算）。
+ *  R21：必须**真的**处于跳过态才预绘。视口上方 600px 以外不等于跳过（WebView2 渲染
+ *  窗前沿实测 ~2200px）——对已变现的块预绘是真实的布局变更，而这条路径不带补偿。
+ *  真实滚轮实锤（271KB 档下滚，修复前）：滚轮串间隙的 idle 帧「预绘」视口上方
+ *  825~1108px 的三个段落，行内公式落绘后各长高 3/15/16px，视口内容整体位移 34px，
+ *  下一帧才被别的补偿器补回。已变现的块交给公式泵（pumpCompensate 同帧补偿）。 */
 function prePaintSkippedBlockOnce(el: Element): void {
   if (prePaintedBlocks.has(el)) return;
+  if (!isCvSkipped(el)) return; // 已变现：不走零布局预绘，也不记入已预绘集合（变回跳过态后仍可预绘）
   prePaintedBlocks.add(el);
   paintCachedMathInBlock(el);
 }
@@ -2078,6 +2084,7 @@ export function __cvWarmInternalsForTest(): {
   sanitizeCloneWidgets: (clone: Element) => void;
   finalizeMath: (clone: Element) => boolean;
   statsSnapshot: () => CvWarmStats;
+  prePaintSkippedOnce: (el: Element) => void;
 } {
   return {
     ensureRuler: ensureWarmRuler,
@@ -2085,6 +2092,7 @@ export function __cvWarmInternalsForTest(): {
     sanitizeCloneWidgets,
     finalizeMath: finalizeCloneMath,
     statsSnapshot: () => ({ ...warmStats }),
+    prePaintSkippedOnce: prePaintSkippedBlockOnce,
   };
 }
 
