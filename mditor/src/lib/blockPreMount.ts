@@ -511,6 +511,8 @@ function mountInRange(
 // 高度连续 MOUNT_SETTLE_QUIET_MS 不变（上限 MOUNT_SETTLE_MAX_MS）：高度一变就
 // 刷新高度表；块整体在视口顶上方时同步补写 scrollTop——RO 回调在本帧 paint 前
 // 执行，零帧可见窗口（与 premount-comp 同款纪律）。
+// R21：在跳过态被预挂载的块（预留未撤）不按 4s 上限收尾，观察到变现为止——变现
+// 长高走同一条补偿路径（见 finishSettleWatch）。
 
 const MOUNT_SETTLE_QUIET_MS = 800;
 const MOUNT_SETTLE_MAX_MS = 4000;
@@ -524,7 +526,26 @@ const settleWatches = new WeakMap<HTMLElement, SettleWatch>();
 /** 把定时收尾推迟到 `ms` 后（每次高度变化都续期）。 */
 function armSettleTimer(el: HTMLElement, w: SettleWatch, ms: number): void {
   window.clearTimeout(w.timer);
-  w.timer = window.setTimeout(() => unwatchMountedBlock(el), ms);
+  w.timer = window.setTimeout(() => finishSettleWatch(el), ms);
+}
+
+/** 定型跟踪收尾（计时到期）。R21：块若仍是 c-v 跳过态且高度预留未撤，说明它是在
+ *  跳过态被预挂载的——pin 还是占位高（`refreshCvPinForBlock` 对跳过态早退，挂载态
+ *  真实高度没量到），要等它进入浏览器渲染窗**变现**那一帧才长到真实高度。这笔长高
+ *  必须有人补：观察到变现为止（变现时的长高仍走 onSettleResize 既有路径：块在视口
+ *  上方 → paint 前补写 scrollTop → 刷新高度表并撤预留）。R21 真实滚轮实锤（修复前）：
+ *  开档后位置未稳时被预挂载的块级公式全带着占位 pin，用户数秒后上滚，块变现时各
+ *  长高 57~102px，68KB 档一次上滚 12 处、视口内容顺向多走 678px、零补偿。
+ *  旧逻辑挂载 4s 后一律收尾，停顿期挂的块等用户滚到时早已无人观察。已拆回占位
+ *  （teardown）或脱离文档的块照常收尾。 */
+function finishSettleWatch(el: HTMLElement): void {
+  const w = settleWatches.get(el);
+  if (!w) return;
+  if (el.isConnected && !isPlaceholder(el) && hasCodeBlockReserve(el) && isCvSkipped(el)) {
+    armSettleTimer(el, w, MOUNT_SETTLE_MAX_MS); // 尚未变现：续观察
+    return;
+  }
+  unwatchMountedBlock(el);
 }
 
 function unwatchMountedBlock(el: HTMLElement): void {
