@@ -71,6 +71,8 @@
 // 常数次属性读取（亚毫秒级）；逐块详细比对只在触发后的短窗口按 100ms
 // 步频开启。
 
+import { frameTraceAdd, frameTraceOn } from "./frameTrace";
+
 /** 事件级别（面板按级别着色）。 */
 export type ScrollDebugLevel = "info" | "warn" | "error";
 
@@ -1247,6 +1249,9 @@ export function attachScrollWatch(host: HTMLElement): () => void {
   const tick = () => {
     if (disposed) return;
     raf = requestAnimationFrame(tick);
+    // R21 观测补点：诊断 tick 自身的每帧耗时（观测关闭时不读时钟）。
+    const tracing = frameTraceOn();
+    const tT = tracing ? performance.now() : 0;
     try {
       const now = performance.now();
       const st = host.scrollTop;
@@ -1604,6 +1609,7 @@ export function attachScrollWatch(host: HTMLElement): () => void {
     } catch {
       /* 诊断永不抛错 */
     }
+    if (tracing) frameTraceAdd("debug.tick", performance.now() - tT);
   };
   raf = requestAnimationFrame(tick);
 

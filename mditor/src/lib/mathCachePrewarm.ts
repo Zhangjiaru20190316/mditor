@@ -31,6 +31,7 @@ import type { EditorView } from "@milkdown/prose/view";
 import { katexCacheRemainingEntries, peekCached, renderToStringCached } from "./katexCache";
 import { lazyInlineMathEnabled, msSinceUserInput } from "./lazyInlineMath";
 import { isCvRestoreCoverActive } from "./cvMemory";
+import { frameTraceAdd, frameTraceOn } from "./frameTrace";
 
 /** 批内时间预算（ms）：对齐 cvMemory 的 PREWARM_MEASURE_BUDGET_MS。 */
 const PREWARM_BATCH_BUDGET_MS = 8;
@@ -111,6 +112,9 @@ export function startMathCachePrewarm(view: EditorView): void {
         scheduleIdle(step); // 用户输入或恢复覆盖窗内让路：不派发批次
         return;
       }
+      // R21 观测补点：本批冷算耗时（观测关闭时不读时钟）。
+      const tracing = frameTraceOn();
+      const tT = tracing ? performance.now() : 0;
       const t0 = performance.now();
       while (i < cold.length) {
         const src = cold[i++];
@@ -121,6 +125,7 @@ export function startMathCachePrewarm(view: EditorView): void {
         }
         if (performance.now() - t0 >= PREWARM_BATCH_BUDGET_MS) break;
       }
+      if (tracing) frameTraceAdd("prewarm.math", performance.now() - tT);
       if (i < cold.length) scheduleIdle(step);
     };
     scheduleIdle(step);

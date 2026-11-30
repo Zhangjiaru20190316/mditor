@@ -44,6 +44,7 @@ import {
   paintCachedMathInBlock,
   prioritizeRestoreBandMath,
 } from "./lazyInlineMath";
+import { frameTraceAdd, frameTraceOn, span } from "./frameTrace";
 
 /* -------------------------------------------------------------------------- */
 /* 纯逻辑：内容寻址高度表（可单测）                                             */
@@ -642,6 +643,9 @@ export function hydrateKnownPins(view: EditorView): void {
         scheduleIdle(step);
         return;
       }
+      // R21 观测补点：本批直写耗时（观测关闭时不读时钟；控制流不变）。
+      const tracing = frameTraceOn();
+      const tT = tracing ? performance.now() : 0;
       const batch: PinItem[] = [];
       const t0 = performance.now();
       while (k < order.length) {
@@ -670,6 +674,7 @@ export function hydrateKnownPins(view: EditorView): void {
           });
         }
       }
+      if (tracing) frameTraceAdd("hydrate.cv", performance.now() - tT);
       if (k < order.length) scheduleIdle(step);
     } catch {
       /* 尽力而为 */
@@ -1053,6 +1058,9 @@ async function runPrewarm(
         scheduleIdle(step);
         return;
       }
+      // R21 观测补点：本批量测 + 落 pin 耗时（观测关闭时不读时钟；控制流不变）。
+      const tracing = frameTraceOn();
+      const tT = tracing ? performance.now() : 0;
       const batch: PinItem[] = [];
       const tM0 = performance.now();
       while (k < order.length) {
@@ -1101,6 +1109,7 @@ async function runPrewarm(
       if (batch.length > 0 && host) {
         applyPinBatchWithComp(view, host, batch, false);
       }
+      if (tracing) frameTraceAdd("prewarm.cv", performance.now() - tT);
       scrollCount("prewarm.chunk");
       const now = performance.now();
       if (now - lastEmitAt >= 800) {
@@ -1607,6 +1616,23 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
   const dir: -1 | 0 | 1 = kind === "scroll" ? (warmDir === 0 ? 0 : (warmDir as 1 | -1)) : 0;
   const rulerW = resolveRulerWidth(hostRect.width);
   const coldMax = kind === "scroll" ? FINALIZE_COLD_MAX_SCROLL : FINALIZE_COLD_MAX_IDLE;
+  // R21 观测补点：扫描 / 克隆量测 / 跳过态预绘 / 落 pin 四段耗时（观测关闭时不读时钟）。
+  const tracing = frameTraceOn();
+  let tScan = 0;
+  let tMeasure = 0;
+  let tPrePaint = 0;
+  let tFlush = 0;
+  const emitTrace = (): void => {
+    if (tScan) frameTraceAdd(`warm.${kind}.scan`, tScan);
+    if (tMeasure) frameTraceAdd(`warm.${kind}.measure`, tMeasure);
+    if (tPrePaint) frameTraceAdd(`warm.${kind}.prepaint`, tPrePaint);
+    if (tFlush) frameTraceAdd(`warm.${kind}.flush`, tFlush);
+  };
+  const prePaintAll = (els: HTMLElement[]): void => {
+    const tp = tracing ? performance.now() : 0;
+    for (const el of els) prePaintSkippedBlockOnce(el);
+    if (tracing) tPrePaint += performance.now() - tp;
+  };
 
   const locateBlock = (el: Element): { pos: number; node: PMNode } | null => {
     try {
@@ -1668,6 +1694,7 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
     let bandCapped = false;
 
     if (order === "up") {
+      const ts = tracing ? performance.now() : 0;
       for (let i = ai - 1; i >= 0; i--) {
         const el = kids[i] as HTMLElement;
         const r = el.getBoundingClientRect();
@@ -1692,12 +1719,15 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
           }
         }
       }
+      if (tracing) tScan += performance.now() - ts;
       if (useHysteresis && !foundInsideBaseBand && cands.length === 0) {
         // 仅做必要的跳过态已缓存公式预绘（零布局、不写 scrollTop），不触发任何量测或 pin 写
-        for (const el of skippedToPrePaint) prePaintSkippedBlockOnce(el);
+        prePaintAll(skippedToPrePaint);
+        emitTrace();
         return;
       }
     } else {
+      const ts = tracing ? performance.now() : 0;
       let i = ai;
       while (i < n && kids[i].getBoundingClientRect().top < hostRect.bottom) i++;
       for (; i < n; i++) {
@@ -1714,9 +1744,11 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
           }
         }
       }
+      if (tracing) tScan += performance.now() - ts;
     }
 
     // 阶段二：统一克隆量测（写尺）+ 入队待落 pin + 跳过态公式预绘。
+    const tm = tracing ? performance.now() : 0;
     for (const c of cands) {
       if (c.loc.existing) {
         warmPendingPins.set(c.el, c.loc.existing);
@@ -1741,8 +1773,9 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
         break;
       }
     }
+    if (tracing) tMeasure += performance.now() - tm;
     // 其余已加 pin 但尚未预绘的上方跳过态块（如 tab-restore 水合块）补齐预绘。
-    for (const el of skippedToPrePaint) prePaintSkippedBlockOnce(el);
+    prePaintAll(skippedToPrePaint);
     if (bandCapped) capped = true;
   };
 
@@ -1756,8 +1789,11 @@ function warmFrame(kind: "scroll" | "idle" | "restore"): { measured: number; cap
   // R19：同 rAF 帧内立即直写 DOM + 哨兵同步补偿（零 150ms 防抖、零 PM dispatch）。
   // 恢复梯子飞行期（sjActive）暂存 warmPendingPins，收尾首拍一次性落地。
   if (!sjActive && warmPendingPins.size > 0) {
+    const tf = tracing ? performance.now() : 0;
     flushWarmPendingPins(kind === "restore");
+    if (tracing) tFlush = performance.now() - tf;
   }
+  emitTrace();
   return { measured, capped };
 }
 
@@ -1765,7 +1801,7 @@ function warmSchedule(): void {
   if (warmRaf != null) return;
   warmRaf = window.requestAnimationFrame(() => {
     warmRaf = null;
-    const { capped } = warmFrame("scroll");
+    const { capped } = span("warm.scroll", () => warmFrame("scroll"));
     if (capped) warmSchedule();
   });
 }
@@ -1777,7 +1813,7 @@ function warmScheduleIdle(delayMs: number): void {
     warmIdleTimer = null;
     warmIdleRaf = window.requestAnimationFrame(() => {
       warmIdleRaf = null;
-      const { measured, capped } = warmFrame("idle");
+      const { measured, capped } = span("warm.idle", () => warmFrame("idle"));
       const delay = measured > 0 || capped ? WARM_IDLE_MIN_MS : warmIdleDelayMs * 2;
       warmScheduleIdle(delay);
     });
@@ -1915,7 +1951,7 @@ export function prewarmRestoreCover(windowMs = WARM_RESTORE_COVER_MS): void {
           return;
         }
         const sk0 = warmStats.skipped;
-        const r = warmFrame("restore");
+        const r = span("warm.restore", () => warmFrame("restore"));
         const skippedNow = warmStats.skipped > sk0;
         const host = findWarmHost();
         if (host && host.dataset.smoothJump === undefined && warmPendingPins.size > 0) {

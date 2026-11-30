@@ -92,6 +92,7 @@
 
 import { noteScrollWrite, scrollCount } from "./scrollDebug";
 import { hasCodeBlockReserve, isCvSkipped, refreshCvPinForBlock } from "./cvMemory";
+import { frameTraceAdd, frameTraceOn, span } from "./frameTrace";
 
 /** 原型配置（window.__blockPreMountCfg；字段缺省回退默认）。 */
 interface BlockPreMountCfg {
@@ -376,7 +377,7 @@ function scheduleSweep(): void {
   rafScheduled = true;
   window.requestAnimationFrame(() => {
     rafScheduled = false;
-    sweep();
+    span("premount.sweep", sweep); // R21 观测补点
   });
 }
 
@@ -421,6 +422,10 @@ function mountInRange(
   const trigger = getTrigger();
   if (!trigger) return { count: 0, capped: false };
   const t0 = performance.now();
+  // R21 观测补点：全表扫描 vs 触发挂载的耗时拆分（观测关闭时不读时钟）。
+  const tracing = frameTraceOn();
+  const tAll = tracing ? performance.now() : 0;
+  let mountMs = 0;
   let mounted = 0;
   let capped = false;
   for (const el of getCodeBlocks(host)) {
@@ -462,6 +467,7 @@ function mountInRange(
     const tMount = performance.now();
     const ok = trigger(el);
     const dt = performance.now() - tMount;
+    mountMs += dt;
     if (!ok) continue;
     recordMount(dt);
     if (opts.kind === "idle") stats.idleMounted++;
@@ -473,16 +479,25 @@ function mountInRange(
       // 提交——零帧可见窗口。R20：先刷高度表（内含撤高度预留——预留偏大时
       // 撤掉会改高度）再补偿，差值才覆盖全部变化；最后开定型跟踪。
       queueMicrotask(() => {
-        refreshCvPinForBlock(el as HTMLElement);
-        compensateUpMount(host, el, top0, h0);
-        watchMountedBlock(el as HTMLElement);
+        // R21 观测补点：挂载后微任务段（刷高度表 + 上方冷块同步补偿 + 定型跟踪）耗时。
+        span("premount.postMount", () => {
+          refreshCvPinForBlock(el as HTMLElement);
+          compensateUpMount(host, el, top0, h0);
+          watchMountedBlock(el as HTMLElement);
+        });
       });
     } else {
       queueMicrotask(() => {
-        refreshCvPinForBlock(el as HTMLElement);
-        watchMountedBlock(el as HTMLElement);
+        span("premount.postMount", () => {
+          refreshCvPinForBlock(el as HTMLElement);
+          watchMountedBlock(el as HTMLElement);
+        });
       });
     }
+  }
+  if (tracing) {
+    frameTraceAdd("premount.mount", mountMs);
+    frameTraceAdd("premount.scan", performance.now() - tAll - mountMs);
   }
   return { count: mounted, capped };
 }
@@ -580,7 +595,10 @@ function watchMountedBlock(el: HTMLElement): void {
     if (typeof ResizeObserver === "undefined") return;
     if (!el.isConnected) return;
     if (!settleObs) settleObs = new ResizeObserver((entries) => {
-      for (const entry of entries) onSettleResize(entry.target as HTMLElement);
+      // R21 观测补点：定型跟踪回调耗时。
+      span("premount.settle", () => {
+        for (const entry of entries) onSettleResize(entry.target as HTMLElement);
+      });
     });
     let w = settleWatches.get(el);
     if (!w) {
@@ -602,7 +620,7 @@ function sweep(): void {
   if (!host || !richVisible() || !getTrigger()) return;
   stats.sweeps++;
   // recheck 段先行：上一帧（或更早）挂载的冷块语言包迟到的高度差再补。
-  processUpPending(host);
+  span("premount.recheck", () => processUpPending(host)); // R21 观测补点
   const hostRect = host.getBoundingClientRect();
   const up = scrollDir === -1;
   // 预测带：滚动方向前方（下滚=视口底以下；上滚=视口顶以上）。
@@ -627,7 +645,7 @@ function scheduleIdle(delayMs: number): void {
     idleTimer = null;
     idleRaf = window.requestAnimationFrame(() => {
       idleRaf = null;
-      idleSweepFrame();
+      span("premount.idle", idleSweepFrame); // R21 观测补点
     });
   }, idleDelayMs);
 }
@@ -643,7 +661,7 @@ function idleSweepFrame(): void {
     const host = findHost();
     if (host && richVisible()) {
       stats.idleSweeps++;
-      processUpPending(host);
+      span("premount.recheck", () => processUpPending(host)); // R21 观测补点
       const hostRect = host.getBoundingClientRect();
       const run = mountInRange(host, hostRect, hostRect.top - cfg.bandPx, hostRect.bottom + cfg.bandPx, {
         maxN: cfg.maxN,
@@ -663,7 +681,7 @@ function scheduleLandingRender(): void {
   if (landingRaf != null) return;
   landingRaf = window.requestAnimationFrame(() => {
     landingRaf = null;
-    landingRender();
+    span("premount.landing", landingRender); // R21 观测补点
   });
 }
 

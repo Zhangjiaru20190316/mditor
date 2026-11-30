@@ -6,6 +6,7 @@ import { attachActivityTracking } from "./lib/activity";
 import { attachAnnoDebugGlobal } from "./lib/annoDebug";
 import { attachScrollDebugGlobal } from "./lib/scrollDebug";
 import { attachMathPumpStatsGlobal } from "./lib/lazyInlineMath";
+import { attachFrameTraceGlobal } from "./lib/frameTrace";
 import { attachOpDebugGlobal } from "./lib/opDebug";
 import { attachSysDebugGlobal } from "./lib/sysDebug";
 import { attachDevModeGlobal } from "./lib/devMode";
@@ -81,6 +82,10 @@ attachScrollDebugGlobal();
 // 条目等待时长/命中直绘与冷算计数——「公式不渲染/补绘拖尾」排查时直接
 // 调用（只读观测，不改变泵调度行为）。
 attachMathPumpStatsGlobal();
+
+// 滚动期子系统每帧耗时出口（window.__frameTraceStats，R21 观测补点）：默认关，
+// window.__frameTraceCfg = { on: true } 打开——只读观测，不改变任何调度行为。
+attachFrameTraceGlobal();
 
 // 编辑命令遥测出口（window.__opDebug）：被 facade 吞掉的编辑命令异常
 // （v3.9.5 blockCommands 自递归正是这样隐形了数周）——stats/report 直读。

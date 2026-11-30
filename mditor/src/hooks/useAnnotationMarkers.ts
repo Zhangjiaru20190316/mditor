@@ -30,6 +30,7 @@ import { useEffect } from "react";
 import { stampEditorImageLazyAttrs, attachImageSizeLearning } from "../lib/imageLazy";
 import { restoreCodeLineHighlights } from "../lib/codeAnno";
 import { annoCount, withPmObserverPaused } from "../lib/annoDebug";
+import { span } from "../lib/frameTrace";
 
 const LABEL_NUM_RE = /^anno-(\d+)$/;
 
@@ -192,19 +193,22 @@ export function useAnnotationMarkers(ready: boolean): void {
         raf = requestAnimationFrame(() => {
           raf = null;
           lastRun = Date.now();
-          // 合并的单通道 stamp：批注徽章 | 图片懒加载/宽高 | 高亮补画。
-          // 全部在 PM 观察器暂停窗口内执行（图片属性/行内 class 同样是
-          // 写 PM 管辖的 DOM，见 stampAnnotationMarkers 的战争说明）。
-          let hadAnnos = false;
-          let hadImgs = false;
-          withPmObserverPaused(() => {
-            hadAnnos = stampAnnotationMarkers();
-            hadImgs = stampEditorImageLazyAttrs();
-            restoreCodeLineHighlights();
+          // R21 观测补点：合并盖章通道单轮耗时（含文档级查询）。
+          span("stamp.pass", () => {
+            // 合并的单通道 stamp：批注徽章 | 图片懒加载/宽高 | 高亮补画。
+            // 全部在 PM 观察器暂停窗口内执行（图片属性/行内 class 同样是
+            // 写 PM 管辖的 DOM，见 stampAnnotationMarkers 的战争说明）。
+            let hadAnnos = false;
+            let hadImgs = false;
+            withPmObserverPaused(() => {
+              hadAnnos = stampAnnotationMarkers();
+              hadImgs = stampEditorImageLazyAttrs();
+              restoreCodeLineHighlights();
+            });
+            hadStamps = hadAnnos || hadImgs;
+            // 诊断：盖章轮次计数（流式/重建期间频率一眼可见；noop = 早退）。
+            annoCount(hadStamps ? "stamp.pass" : "stamp.noop");
           });
-          hadStamps = hadAnnos || hadImgs;
-          // 诊断：盖章轮次计数（流式/重建期间频率一眼可见；noop = 早退）。
-          annoCount(hadStamps ? "stamp.pass" : "stamp.noop");
         });
     };
 

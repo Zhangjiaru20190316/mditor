@@ -1,5 +1,16 @@
 # Changelog
 
+## 未发布（Unreleased）
+
+### R21 大文档滚动帧预算治理（滑动卡顿，进行中）
+
+- **观测基建**（`src/lib/frameTrace.ts`，默认关）：滚动期各子系统（cvMemory 带内
+  预取 / 行内公式泵 / 代码块预挂载 / 预测扫描 / idle 轮询 / 三套空闲预热 / 盖章
+  通道 / scrollDebug tick）的每帧主线程耗时出口 `window.__frameTraceStats()`
+  （开关 `window.__frameTraceCfg = { on: true }`），供真实滚轮探针按帧对齐归因——
+  R14–R20 只量了位移（跳动/弹回），帧节奏从未被同窗测过。关闭时不读时钟、不起
+  rAF，调度行为零变化。
+
 ## 5.3.10（2026-11-25）：大文档切回后「首滚上跳动/弹回」——公式块三态高度切换根治（R20）
 
 > 归因与复验数据见 `docs/large-doc-upscroll-r20-report.md`；真值口径工具在

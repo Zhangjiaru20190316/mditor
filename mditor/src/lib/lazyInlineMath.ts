@@ -84,6 +84,7 @@ import {
   noteExpectedScrollWrite,
   matchExpectedScrollWrite,
 } from "./scrollDebug";
+import { span } from "./frameTrace";
 
 /** 视口观察余量：提前 800px 渲染（慢速滚动不闪占位）。 */
 const IO_MARGIN = "800px";
@@ -680,22 +681,25 @@ function schedulePump(): void {
   window.requestAnimationFrame(() => {
     pumpScheduled = false;
     if (!pendingRenders.length) return;
-    const anchor0 = lazyEnabled ? pumpAnchorDocTop() : null;
-    if (scrollQuiet(performance.now())) {
-      // 静止：全量补渲染（原 R1b 行为；R17 fix-7：恢复覆盖窗内提速）。
-      // 预算选择复用 t0（少一次 performance.now() 调用——逐调用递增时钟
-      // 的契约测试按调用次数计费，多一次读数就多耗一份帧预算）。
-      pumpStats.quietFrames++;
-      const t0 = performance.now();
-      const budget = pumpFrameBudget(t0, pumpRestoreUntil);
-      while (pendingRenders.length && performance.now() - t0 < budget) {
-        pendingRenders.shift()!.run();
+    // R21 观测补点：整帧（锚点读 → 分类探测 → 落绘/冷算 → 同步补偿）耗时。
+    span("pump.frame", () => {
+      const anchor0 = lazyEnabled ? pumpAnchorDocTop() : null;
+      if (scrollQuiet(performance.now())) {
+        // 静止：全量补渲染（原 R1b 行为；R17 fix-7：恢复覆盖窗内提速）。
+        // 预算选择复用 t0（少一次 performance.now() 调用——逐调用递增时钟
+        // 的契约测试按调用次数计费，多一次读数就多耗一份帧预算）。
+        pumpStats.quietFrames++;
+        const t0 = performance.now();
+        const budget = pumpFrameBudget(t0, pumpRestoreUntil);
+        while (pendingRenders.length && performance.now() - t0 < budget) {
+          pendingRenders.shift()!.run();
+        }
+      } else {
+        // 滚动中：视口内小额渲染 + 方向优先重排，不再空转等待静止窗口。
+        pumpScrollFrame();
       }
-    } else {
-      // 滚动中：视口内小额渲染 + 方向优先重排，不再空转等待静止窗口。
-      pumpScrollFrame();
-    }
-    pumpCompensate(anchor0); // R15：渲染批位移同帧补齐（静止补渲染同样适用）
+      pumpCompensate(anchor0); // R15：渲染批位移同帧补齐（静止补渲染同样适用）
+    });
     if (pendingRenders.length) schedulePump();
   });
 }
@@ -721,6 +725,10 @@ function enqueueRender(entry: PendingRender): void {
  *  gBCR 对 c-v:auto 未布局块是估算位置（偏差可达 ~2k px）——误入=提前
  *  渲染、漏出=维持原队列语义，幂等无害。 */
 export function prioritizeRestoreBandMath(): void {
+  span("sweep.restore", prioritizeRestoreBandMathImpl);
+}
+
+function prioritizeRestoreBandMathImpl(): void {
   try {
     if (!lazyEnabled) return;
     let hostBottom = window.innerHeight;
@@ -904,6 +912,10 @@ export function __resetProactiveSweepForTest(): void {
  *  块框 gBCR 随滚动即时平移（c-v:auto 只跳过内容布局，块框位置/估算高一直
  *  有效），游标增量修正使每次扫描 O(步进块数 + 新进带块数)，与文档规模无关。 */
 export function proactiveSweep(): number {
+  return span("sweep.proactive", proactiveSweepImpl);
+}
+
+function proactiveSweepImpl(): number {
   const st = getSweepState();
   if (!st || st.blocks.length === 0) return 0;
   pumpStats.proactiveSweeps++;
@@ -1004,6 +1016,11 @@ function scheduleProactiveSweep(force = false): void {
 const JUMP_SYNC_CAP = 48;
 
 function proactiveSweepSync(stepPx: number): void {
+  // R21 观测补点：wheel/scroll 监听内的同步微扫耗时（输入延迟的直接来源）。
+  span("sweep.sync", () => proactiveSweepSyncImpl(stepPx));
+}
+
+function proactiveSweepSyncImpl(stepPx: number): void {
   if (stepPx <= 0) return;
   const st = getSweepState();
   if (!st || st.blocks.length === 0) return;
@@ -1323,11 +1340,11 @@ function createLazyInlineMathView(node: PMNode): LazyMathView {
         if (!scrollQuiet(performance.now())) {
           demoteTimer = window.setTimeout(() => {
             demoteTimer = null;
-            demote();
+            span("pump.demote", demote); // R21 观测补点
           }, DEMOTE_DELAY);
           return;
         }
-        demote();
+        span("pump.demote", demote); // R21 观测补点
       }, DEMOTE_DELAY);
     }
   });

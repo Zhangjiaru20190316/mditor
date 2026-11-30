@@ -32,6 +32,7 @@ import { peekCached } from "./katexCache";
 import { inlineBoxFor, noteInlineBox, lazyInlineMathEnabled, msSinceUserInput } from "./lazyInlineMath";
 import { mathPrewarmShouldYield } from "./mathCachePrewarm";
 import { isCvRestoreCoverActive } from "./cvMemory";
+import { frameTraceAdd, frameTraceOn } from "./frameTrace";
 
 interface InlineBoxPrewarmCfg {
   on: boolean;
@@ -144,6 +145,9 @@ export function startInlineBoxPrewarm(view: EditorView): void {
       const cfg = readCfg();
       const el = ensureSizer();
       if (!el) return;
+      // R21 观测补点：本批测盒耗时（逐条 innerHTML + 强制布局读 rect；观测关闭时不读时钟）。
+      const tracing = frameTraceOn();
+      const tT = tracing ? performance.now() : 0;
       const t0 = performance.now();
       while (i < todo.length) {
         const src = todo[i++];
@@ -165,6 +169,7 @@ export function startInlineBoxPrewarm(view: EditorView): void {
         if (dt > stats.measureMsMax) stats.measureMsMax = dt;
         if (dt >= cfg.batchMs) break;
       }
+      if (tracing) frameTraceAdd("prewarm.box", performance.now() - tT);
       stats.batches++;
       if (i < todo.length) scheduleIdle(step);
       else dropSizer();
